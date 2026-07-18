@@ -1,0 +1,97 @@
+{
+  "title": "complete_scorm_training",
+  "description": "Generalized strategy and tool sequence for navigating and completing interactive SCORM e-learning modules (e.g. Cornerstone, NAVEX). This includes handling popups, skipping media, clicking through carousels/summary points, answering quizzes, and safely confirming attestation.",
+  "generalized_steps": [
+    {
+      "action": "browser_goto",
+      "args": {
+        "url": "<Target LMS URL>"
+      }
+    },
+    {
+      "action": "type_credential",
+      "args": {
+        "domain": "<SSO Domain>",
+        "field": "username",
+        "selector": "input[type=\"email\"]"
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "input[type=\"submit\"]"
+      }
+    },
+    {
+      "action": "browser_type",
+      "args": {
+        "selector": "input[placeholder=\"Search for learning\"]",
+        "text": "<Target Training Title>"
+      }
+    },
+    {
+      "action": "browser_click_text",
+      "args": {
+        "text": "<Target Training Title>"
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "a[aria-label=\"Launch: <Target Training Title>\"]"
+      }
+    },
+    {
+      "action": "browser_switch_tab",
+      "args": {
+        "index": 1
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "button[aria-label=\"Silent\"]"
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "button.btn.next[aria-label=\"Image Navigator Next\"]"
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "button#next-btn"
+      }
+    },
+    {
+      "action": "browser_get_interactables",
+      "args": {}
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "button[aria-label=\"Summary Point 1\"]"
+      }
+    },
+    {
+      "action": "browser_click",
+      "args": {
+        "selector": "input[type=\"radio\"]:nth-of-type(3)"
+      }
+    },
+    {
+      "action": "browser_click_text",
+      "args": {
+        "text": "Submit"
+      }
+    },
+    {
+      "action": "browser_click_text",
+      "args": {
+        "text": "I Agree"
+      }
+    }
+  ]
+}
