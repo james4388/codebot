@@ -17,13 +17,13 @@ global_shared_state = None
 def sigint_handler(signum, frame):
     global interrupted
     if interrupted:
-        print("\n[bold red]Forced exit.[/bold red]")
+        dual_print("\n[bold red]Forced exit.[/bold red]")
         import sys
         sys.exit(1)
     interrupted = True
     if global_shared_state is not None:
         global_shared_state['interrupted'] = True
-    print("\n[bold yellow]Agent paused. Waiting for current operation to yield...[/bold yellow]")
+    dual_print("\n[bold yellow]Agent paused. Waiting for current operation to yield...[/bold yellow]")
 
 from browser import BrowserManager
 from skills_manager import SkillsManager
@@ -91,6 +91,12 @@ async def run_agent_loop(codebot_mgr, prompt):
     while not codebot_mgr.shared_state['task_complete']:
         try:
             async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+                # Check for incremental streaming chunks
+                if event.partial:
+                    # 1. Capture the Thinking Stream
+                    if hasattr(event, 'reasoning') and event.reasoning:
+                        print(f"[Thinking]: {event.reasoning}", end="", flush=True)
+
                 # Stream parts
                 if event.content and event.content.parts:
                     for part in event.content.parts:

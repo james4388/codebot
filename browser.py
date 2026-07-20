@@ -465,13 +465,17 @@ class BrowserManager:
                     await self.page.mouse.click(target_x, target_y, delay=random.randint(50, 150))
                     await asyncio.sleep(random.uniform(0.5, 1.5))
                     await self.lock_user_input()
-                    return True, "Success"
+                    match_count = len(visible_locators)
+                    msg = "Success" if match_count <= 1 else f"Success (Warning: found {match_count} visible elements matching '{text}'. Clicked the first one. If nothing happened, consider using a more specific CSS selector or coordinates.)"
+                    return True, msg
                 else:
                     try:
                         await loc.click(force=True, delay=random.randint(50, 150))
                         await asyncio.sleep(random.uniform(0.5, 1.5))
                         await self.lock_user_input()
-                        return True, "Success (Native Click Fallback)"
+                        match_count = len(visible_locators)
+                        msg = "Success (Native Click Fallback)" if match_count <= 1 else f"Success (Native Click Fallback. Warning: found {match_count} visible elements matching '{text}'. Clicked the first one.)"
+                        return True, msg
                     except Exception as e:
                         self.logger(f"Native click fallback failed for '{text}': {e}")
             
