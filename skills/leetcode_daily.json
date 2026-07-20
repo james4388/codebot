@@ -35,7 +35,7 @@
       }
     },
     {
-      "intent": "If Cloudflare Turnstile appears, DO NOT try to click it yourself. Ask the user for help.",
+      "intent": "If Cloudflare Turnstile appears, DO NOT try to click it yourself if it not clicked. Ask the user for help.",
       "tool": "ask_user",
       "args": {
         "question": "Can you please click the Cloudflare verification checkbox for me?"
@@ -52,7 +52,7 @@
       "intent": "CRITICAL: Do NOT write massive theoretical algorithms in your reasoning block! It will hit max_tokens. Keep reasoning under 200 words and immediately output the tool call.",
       "tool": "browser_paste",
       "args": {
-        "selector": ".monaco-editor .view-lines",
+        "selector": ".view-lines",
         "text": "class Solution:\\n    def... (your complete code here)"
       }
     },
