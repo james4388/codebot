@@ -1,0 +1,67 @@
+{
+  "title": "Solve LeetCode Daily Problem",
+  "description": "Efficiently navigate to and solve the LeetCode daily challenge without getting stuck or hitting reasoning limits.",
+  "steps": [
+    {
+      "intent": "Navigate directly to the problems list instead of the homepage.",
+      "tool": "browser_goto",
+      "args": {
+        "url": "https://leetcode.com/problemset/"
+      }
+    },
+    {
+      "intent": "If not logged in, go to login page.",
+      "tool": "browser_goto",
+      "args": {
+        "url": "https://leetcode.com/accounts/login/"
+      }
+    },
+    {
+      "intent": "Type credentials.",
+      "tool": "type_credential",
+      "args": {
+        "domain": "leetcode.com",
+        "field": "username",
+        "selector": "input[name='username']"
+      }
+    },
+    {
+      "intent": "Type password.",
+      "tool": "type_credential",
+      "args": {
+        "domain": "leetcode.com",
+        "field": "password",
+        "selector": "input[type='password']"
+      }
+    },
+    {
+      "intent": "If Cloudflare Turnstile appears, DO NOT try to click it yourself if it not clicked. Ask the user for help.",
+      "tool": "ask_user",
+      "args": {
+        "question": "Can you please click the Cloudflare verification checkbox for me?"
+      }
+    },
+    {
+      "intent": "Click the first problem in the list, which is usually the daily challenge, or navigate to it directly using the calendar link.",
+      "tool": "browser_click",
+      "args": {
+        "selector": "div[role='rowgroup'] a"
+      }
+    },
+    {
+      "intent": "CRITICAL: Do NOT write massive theoretical algorithms in your reasoning block! It will hit max_tokens. Keep reasoning under 200 words and immediately output the tool call.",
+      "tool": "browser_paste",
+      "args": {
+        "selector": ".view-lines",
+        "text": "class Solution:\\n    def... (your complete code here)"
+      }
+    },
+    {
+      "intent": "If you get a TLE (Time Limit Exceeded) or the algorithm is too complex, click the 'Solutions' tab, click the top Python solution, extract the code, go back to the 'Description' tab, and paste it using browser_paste.",
+      "tool": "browser_click_text",
+      "args": {
+        "text": "Solutions"
+      }
+    }
+  ]
+}

@@ -216,3 +216,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+.credentials.json
+.browser_profile
+.venv/
+logs/
+.DS_Store
+__pycache__/
+**/__pycache__/
