@@ -565,8 +565,17 @@ class BrowserManager:
                 await self.page.keyboard.press("Backspace")
                 await asyncio.sleep(0.1)
                 
-                # Insert text directly (bypasses auto-indent and works on non-inputs)
-                await self.page.keyboard.insert_text(text)
+                # Dispatch a true synthetic paste event to bypass cascading auto-indent in Monaco
+                await self.page.evaluate('''text => {
+                    const dataTransfer = new DataTransfer();
+                    dataTransfer.setData('text/plain', text);
+                    const event = new ClipboardEvent('paste', {
+                        clipboardData: dataTransfer,
+                        bubbles: true,
+                        cancelable: true
+                    });
+                    document.activeElement.dispatchEvent(event);
+                }''', text)
             except Exception as e:
                 self.logger(f"Native paste failed: {e}")
                 await self.lock_user_input()

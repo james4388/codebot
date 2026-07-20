@@ -66,7 +66,7 @@ CRITICAL SKILLS INSTRUCTION: Before you formulate your plan or take ANY actions 
         # Litellm integration via google.adk
         agent = LlmAgent(
             name="CodebotBrowserAgent",
-            model=LiteLlm(model=self.model_id),
+            model=LiteLlm(model=self.model_id, stream=True),
             instruction=system_instruction,
             description="Autonomous browser agent.",
             tools=adk_tools

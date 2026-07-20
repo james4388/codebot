@@ -5,6 +5,7 @@ from rich.panel import Panel
 from rich.live import Live
 from rich.text import Text
 from rich.markdown import Markdown
+from google.adk.agents.run_config import RunConfig, StreamingMode
 import json
 import datetime
 import os
@@ -16,13 +17,20 @@ global_shared_state = None
 
 def sigint_handler(signum, frame):
     global interrupted
-    if interrupted:
-        dual_print("\n[bold red]Forced exit.[/bold red]")
-        import sys
-        sys.exit(1)
-    interrupted = True
+    
     if global_shared_state is not None:
+        if global_shared_state.get('interrupted'):
+            dual_print("\n[bold red]Forced exit.[/bold red]")
+            import sys
+            sys.exit(1)
         global_shared_state['interrupted'] = True
+    else:
+        if interrupted:
+            dual_print("\n[bold red]Forced exit.[/bold red]")
+            import sys
+            sys.exit(1)
+        interrupted = True
+        
     dual_print("\n[bold yellow]Agent paused. Waiting for current operation to yield...[/bold yellow]")
 
 from browser import BrowserManager
@@ -90,25 +98,32 @@ async def run_agent_loop(codebot_mgr, prompt):
     # We loop until task is complete.
     while not codebot_mgr.shared_state['task_complete']:
         try:
-            async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
-                # Check for incremental streaming chunks
-                if event.partial:
-                    # 1. Capture the Thinking Stream
+            async for event in runner.run_async(
+                user_id=user_id, 
+                session_id=session_id, 
+                new_message=content,
+                run_config=RunConfig(streaming_mode=StreamingMode.SSE)
+            ):
+                # Process streaming events
+                if getattr(event, 'partial', False):
+                    # Partial chunk: print to console in real-time, but don't log yet
                     if hasattr(event, 'reasoning') and event.reasoning:
-                        print(f"[Thinking]: {event.reasoning}", end="", flush=True)
-
-                # Stream parts
-                if event.content and event.content.parts:
-                    for part in event.content.parts:
-                        if hasattr(part, 'text') and part.text:
-                            # Stream thinking/text to console and log file
-                            text = part.text
-                            dual_print(text, end="")
-                            
-                        # If the agent calls a tool (depending on ADK representation, it might be in executable_code or tool_call)
-                        if hasattr(part, 'function_call') and part.function_call:
-                            call_str = f"\n[TOOL CALL] {part.function_call.name}({part.function_call.args})\n"
-                            dual_print(f"[bold magenta]{call_str}[/bold magenta]", end="")
+                        print(f"[dim][Thinking]: {event.reasoning}[/dim]", end="", flush=True)
+                    if getattr(event, 'content', None) and getattr(event.content, 'parts', None):
+                        for part in event.content.parts:
+                            if hasattr(part, 'text') and part.text:
+                                print(part.text, end="", flush=True)
+                else:
+                    # Final chunk: log the complete text to file (since we already streamed to console)
+                    if getattr(event, 'content', None) and getattr(event.content, 'parts', None):
+                        for part in event.content.parts:
+                            if hasattr(part, 'text') and part.text:
+                                with open(LOG_FILE, "a", encoding="utf-8") as f:
+                                    f.write(part.text)
+                            # Tool calls are only resolved in the final chunk
+                            if hasattr(part, 'function_call') and part.function_call:
+                                call_str = f"\n[TOOL CALL] {part.function_call.name}({part.function_call.args})\n"
+                                dual_print(f"[bold magenta]{call_str}[/bold magenta]", end="")
             
             dual_print("") # newline after streaming
             
