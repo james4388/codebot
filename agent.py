@@ -6,11 +6,16 @@ from google.adk.models.lite_llm import LiteLlm
 from tools import CodebotToolsRegistry
 
 class CodebotAgent:
-    def __init__(self, browser_manager, skills_manager, base_url="http://localhost:11434", model_id="ollama/gemma4:31b", max_history_turns=8, log_file=None, logger=None):
+    def __init__(self, browser_manager, skills_manager, base_url="http://localhost:11434", model_id="ollama/gemma4:31b", max_history_turns=8, log_file=None, logger=None, depth=0, role="Main Orchestrator", persona="", invoke_subagent_callback=None):
         self.browser = browser_manager
         self.skills = skills_manager
         self.base_url = base_url
         self.model_id = model_id
+        self.max_history_turns = max_history_turns
+        self.depth = depth
+        self.role = role
+        self.persona = persona
+        self.invoke_subagent_callback = invoke_subagent_callback
         
         # We need to tell LiteLLM about the base url. We can set it in the environment variable for LiteLLM.
         # Alternatively, we can pass it via LiteLlm constructor if supported. 
@@ -32,7 +37,40 @@ class CodebotAgent:
     async def get_system_prompt(self):
         skills_context = await self.skills.get_skills_context()
         memory_context = f"\nYOUR CURRENT TO-DO LIST/MEMORY:\n{self.shared_state['memory']}\n" if self.shared_state['memory'] else ""
+        
+        if self.depth == 0:
+            task_list_str = "\nCURRENT CHECKLIST:\n(No tasks added yet. You MUST create a checklist.)\n"
+            if 'task_list' in self.shared_state and self.shared_state['task_list']:
+                task_list_str = "\nCURRENT CHECKLIST:\n"
+                for i, t in enumerate(self.shared_state['task_list']):
+                    mark = "[x]" if t["status"] == "completed" else "[ ]"
+                    task_list_str += f"{i+1}. {mark} {t['task']}\n"
+
+            role_directive = f"""You are the Main Orchestrator. 
+Your job is to manage the browser UI and delegate heavy thinking to subagents.
+
+CRITICAL PLAN-AND-EXECUTE INSTRUCTION: 
+Before taking ANY actions, you MUST use the `manage_task_list` tool to create a high-level step-by-step plan for the entire objective. 
+Use standardized, generalized task names (e.g., 'Authentication', 'Navigation', 'Data Extraction', 'Problem Solving') rather than overly specific ones. This ensures we can analyze metrics for these reusable tasks across different runs.
+You must execute this checklist sequentially, using `manage_task_list` to mark items complete as you go.
+{task_list_str}
+For complex tasks (like algorithm solving or deep analysis), you MUST delegate to a subagent using the `invoke_subagent` tool. 
+CRITICAL: DO NOT attempt to solve algorithmic problems yourself in your thoughts. Extract the problem text from the UI, and pass it directly to a subagent. 
+When invoking a subagent, provide a short `role` (e.g. 'Leetcode Solver'), a detailed `persona`, and a strict `task` boundary. 
+Example boundary: "Your task is ONLY to return the Python code solution. Do NOT attempt to use browser tools to submit it. I will handle the UI." 
+For simple, one-off UI actions (clicking, typing, scrolling), perform them yourself."""
+        else:
+            role_directive = f"""You are a Subagent assigned to a specific task.
+Your role is: {self.role}
+Your persona: {self.persona}
+CRITICAL: Focus ONLY on your assigned task. Do NOT attempt to solve the overall problem, and do NOT take UI actions (like submitting forms or navigating) unless explicitly requested in your task. 
+Once your assigned task is complete, you MUST call `finish_task` immediately with your final output (e.g., the raw code) to return control to the Orchestrator."""
+            if self.depth < 3:
+                role_directive += "\nIf your assigned task is too complex, you can delegate sub-tasks to your own subagents using the `invoke_subagent` tool."
+
         return f"""You are an autonomous browser agent with vision capabilities. Your goal is to accomplish the user's task.
+{role_directive}
+
 You will receive an image of the current browser screen and the current URL.
 You must use the provided tools to interact with the browser. You can call multiple tools in one go if you are confident.
 {memory_context}
@@ -58,17 +96,19 @@ CRITICAL SKILLS INSTRUCTION: Before you formulate your plan or take ANY actions 
 """
 
     async def create_adk_agent(self):
-        tools_registry = CodebotToolsRegistry(self.browser, self.skills, self.shared_state)
+        tools_registry = CodebotToolsRegistry(self.browser, self.skills, self.shared_state, depth=self.depth, invoke_subagent_callback=self.invoke_subagent_callback)
         adk_tools = tools_registry.get_tools_list()
         
         system_instruction = await self.get_system_prompt()
         
+        agent_name = f"CodebotBrowserAgent_{self.role.replace(' ', '')}"
+        
         # Litellm integration via google.adk
         agent = LlmAgent(
-            name="CodebotBrowserAgent",
+            name=agent_name,
             model=LiteLlm(model=self.model_id, stream=True),
             instruction=system_instruction,
-            description="Autonomous browser agent.",
+            description=f"Autonomous browser agent. Role: {self.role}",
             tools=adk_tools
         )
         return agent

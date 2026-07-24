@@ -71,74 +71,117 @@ def dual_input(prompt_text):
         f.write(clean_prompt + user_input + "\n")
     return user_input
 
-async def run_agent_loop(codebot_mgr, prompt):
+async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=None):
     global interrupted
+    from metrics_logger import MetricsLogger
+    metrics_logger = MetricsLogger(adk_session_id)
+    codebot_mgr.shared_state['metrics_logger'] = metrics_logger
+    
     adk_agent = await codebot_mgr.create_adk_agent()
     
     session_service = InMemorySessionService()
-    # InMemorySessionService might have create_session async, or sync based on adk internals.
-    # From ADK docs: asyncio.run(session_service.create_session(...)) or await session_service.create_session(...)
     app_name = "codebot_app"
-    user_id = "cli_user"
-    session_id = "cli_session"
     
     try:
-        session = await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+        session = await session_service.create_session(app_name=app_name, user_id=user_id, session_id=adk_session_id)
     except TypeError:
         # Some versions might be sync
-        session = session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+        session = session_service.create_session(app_name=app_name, user_id=user_id, session_id=adk_session_id)
         
     runner = Runner(agent=adk_agent, app_name=app_name, session_service=session_service)
     
     content = types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
     
-    dual_print("[bold cyan]Agent is thinking...[/bold cyan]")
+    agent_prefix = f"[{codebot_mgr.role}({codebot_mgr.depth})]"
+    
+    dual_print(f"[bold cyan]{agent_prefix} is thinking...[/bold cyan]")
+    
+    turns_taken = 0
     
     # We loop until task is complete.
-    # We loop until task is complete.
     while not codebot_mgr.shared_state['task_complete']:
+        if max_turns and turns_taken >= max_turns:
+            return f"Failed: Subagent exceeded max turns ({max_turns})."
+            
+        turns_taken += 1
+        
         try:
+            from google.adk.sessions.base_session_service import GetSessionConfig
+            turn_text = ""
             async for event in runner.run_async(
                 user_id=user_id, 
-                session_id=session_id, 
+                session_id=adk_session_id, 
                 new_message=content,
-                run_config=RunConfig(streaming_mode=StreamingMode.SSE)
+                run_config=RunConfig(
+                    streaming_mode=StreamingMode.SSE,
+                    get_session_config=GetSessionConfig(num_recent_events=codebot_mgr.max_history_turns * 2)
+                )
             ):
                 # Process streaming events
-                if getattr(event, 'partial', False):
-                    # Partial chunk: print to console in real-time, but don't log yet
-                    if hasattr(event, 'reasoning') and event.reasoning:
-                        print(f"[dim][Thinking]: {event.reasoning}[/dim]", end="", flush=True)
-                    if getattr(event, 'content', None) and getattr(event.content, 'parts', None):
-                        for part in event.content.parts:
-                            if hasattr(part, 'text') and part.text:
-                                print(part.text, end="", flush=True)
-                else:
-                    # Final chunk: log the complete text to file (since we already streamed to console)
-                    if getattr(event, 'content', None) and getattr(event.content, 'parts', None):
-                        for part in event.content.parts:
-                            if hasattr(part, 'text') and part.text:
-                                with open(LOG_FILE, "a", encoding="utf-8") as f:
-                                    f.write(part.text)
-                            # Tool calls are only resolved in the final chunk
-                            if hasattr(part, 'function_call') and part.function_call:
-                                call_str = f"\n[TOOL CALL] {part.function_call.name}({part.function_call.args})\n"
-                                dual_print(f"[bold magenta]{call_str}[/bold magenta]", end="")
+                if hasattr(event, 'reasoning') and event.reasoning:
+                    print(f"[dim]{agent_prefix} [Thinking]: {event.reasoning}[/dim]", end="", flush=True)
+                
+                if getattr(event, 'content', None) and getattr(event.content, 'parts', None):
+                    for part in event.content.parts:
+                        if hasattr(part, 'text') and part.text:
+                            print(part.text, end="", flush=True)
+                            turn_text += part.text
+                        # Tool calls are only resolved in the final chunk
+                        if hasattr(part, 'function_call') and part.function_call:
+                            from rich.markup import escape
+                            escaped_args = escape(str(part.function_call.args))
+                            call_str = f"\n{agent_prefix} [TOOL CALL] {part.function_call.name}({escaped_args})\n"
+                            dual_print(f"[bold magenta]{call_str}[/bold magenta]", end="")
+                            metrics_logger.tool_calls += 1
+                            metrics_logger.log_event("tool_call", {
+                                "name": part.function_call.name,
+                                "args": str(part.function_call.args)
+                            })
+                            
+                if getattr(event, 'usage_metadata', None):
+                    tokens = event.usage_metadata.total_token_count
+                    dual_print(f"\n[dim cyan]{agent_prefix} [DEBUG] Tokens used: {tokens}[/dim cyan]")
+                    metrics_logger.total_tokens = tokens
+                    metrics_logger.turns += 1
+                    metrics_logger.log_event("telemetry", {"tokens": tokens})
+            
+            if turn_text.strip():
+                with open(LOG_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"\\n{agent_prefix}\\n{turn_text.strip()}\\n")
+                metrics_logger.log_event("text", {"text": turn_text})
             
             dual_print("") # newline after streaming
             
             if codebot_mgr.shared_state['task_complete']:
-                dual_print(f"[bold green]Task Finished: {codebot_mgr.shared_state['summary']}[/bold green]")
-                break
+                dual_print(f"[bold green]{agent_prefix} Task Finished: {codebot_mgr.shared_state['summary']}[/bold green]")
+                metrics_logger.finish(success=True, summary=codebot_mgr.shared_state['summary'])
+                dual_print(f"[bold green]{agent_prefix} Metrics saved to {metrics_logger.metrics_summary_path}[/bold green]")
+                
+                if codebot_mgr.depth == 0:
+                    # LLM-as-a-judge
+                    from evaluator import run_offline_review
+                    await run_offline_review(
+                        metrics_logger=metrics_logger,
+                        prompt=prompt,
+                        model_id=codebot_mgr.model_id,
+                        base_url=codebot_mgr.base_url,
+                        logger=dual_print
+                    )
+                
+                return codebot_mgr.shared_state['summary']
                 
             if codebot_mgr.shared_state['request_visual_next_turn']:
                 codebot_mgr.shared_state['request_visual_next_turn'] = False
                 b64 = await codebot_mgr.browser.get_screenshot_base64()
+                import base64
+                
+                parts = [types.Part.from_text(text="Here is the requested screenshot of the current page.")]
+                if b64:
+                    img_bytes = base64.b64decode(b64)
+                    parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+                    
                 # Feed visual back to agent
-                content = types.Content(role="user", parts=[
-                    types.Part.from_text(text="Here is the requested screenshot of the current page."),
-                    # Depending on exact vision syntax for google.genai, might need from_bytes or similar, but text fallback is here.
-                ])
+                content = types.Content(role="user", parts=parts)
                 continue
                 
             # If agent didn't finish but stopped, we might need to prompt it to continue.
@@ -148,8 +191,8 @@ async def run_agent_loop(codebot_mgr, prompt):
             # Re-raise if the event loop is actually shutting down
             raise
         except Exception as e:
-            dual_print(f"[bold red]Error during agent run: {e}[/bold red]")
-            break
+            dual_print(f"[bold red]{agent_prefix} Error during agent run: {e}[/bold red]")
+            return f"Error: {e}"
 
 async def main_async():
     parser = argparse.ArgumentParser(description="Codebot CLI Agent")
@@ -175,18 +218,34 @@ async def main_async():
     try:
         await browser_manager.start()
         
-        agent_mgr = CodebotAgent(
-            browser_manager=browser_manager,
-            skills_manager=skills_manager,
-            base_url=args.url,
-            model_id=args.model,
-            log_file=LOG_FILE,
-            logger=dual_print
-        )
+        def create_agent(depth=0, role="Main Orchestrator", persona=""):
+            async def subagent_callback(sub_role, sub_persona, sub_task):
+                dual_print(f"\n[bold magenta]>>> Spawning Subagent (Depth: {depth+1}, Role: '{sub_role}') >>>[/bold magenta]")
+                sub_agent = create_agent(depth=depth+1, role=sub_role, persona=sub_persona)
+                sub_session_id = f"subsession_{session_id}_{depth+1}_{int(datetime.datetime.now().timestamp())}"
+                
+                # Subagent should get max_turns limit to prevent runaway
+                result = await execute_agent(sub_agent, sub_task, "cli_user", sub_session_id, max_turns=15)
+                dual_print(f"\n[bold magenta]<<< Subagent '{sub_role}' Finished <<<[/bold magenta]")
+                return result
+
+            return CodebotAgent(
+                browser_manager=browser_manager,
+                skills_manager=skills_manager,
+                base_url=args.url,
+                model_id=args.model,
+                log_file=LOG_FILE,
+                logger=dual_print,
+                depth=depth,
+                role=role,
+                persona=persona,
+                invoke_subagent_callback=subagent_callback
+            )
         
+        agent_mgr = create_agent()
         global_shared_state = agent_mgr.shared_state
         
-        await run_agent_loop(agent_mgr, prompt)
+        await execute_agent(agent_mgr, prompt, "cli_user", "cli_session_" + session_id)
     except KeyboardInterrupt:
         dual_print("[bold red]\nProcess interrupted by user.[/bold red]")
     finally:

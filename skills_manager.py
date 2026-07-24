@@ -16,11 +16,26 @@ class SkillsManager:
         # glob is generally fast enough, but we can run the file IO in a thread
         def _read_files():
             local_skills = []
-            for filepath in glob.glob(os.path.join(self.skills_dir, "*.json")):
+            for filepath in glob.glob(os.path.join(self.skills_dir, "*.md")):
                 try:
                     with open(filepath, "r") as f:
-                        skill = json.load(f)
-                        local_skills.append(skill)
+                        content = f.read()
+                        
+                    title = "Untitled Skill"
+                    description = "No description provided."
+                    lines = content.splitlines()
+                    for line in lines:
+                        clean_line = line.strip()
+                        if clean_line.startswith('# '):
+                            title = clean_line[2:].strip()
+                        elif clean_line.lower().startswith('**description**:'):
+                            description = clean_line.split(':', 1)[1].strip()
+                            
+                    local_skills.append({
+                        "title": title,
+                        "description": description,
+                        "steps": content
+                    })
                 except Exception as e:
                     self.logger(f"Error loading skill {filepath}: {e}")
             return local_skills
@@ -44,27 +59,26 @@ class SkillsManager:
         skills = await self.load_all_skills()
         for skill in skills:
             if skill.get('title', '').lower() == title.lower():
-                # Support both 'steps' and 'generalized_steps' keys
-                steps = skill.get('steps') or skill.get('generalized_steps', [])
-                return json.dumps(steps, indent=2)
+                return skill.get('steps', '')
         return f"Skill '{title}' not found."
 
     async def save_skill(self, title, description, steps):
-        """Save a new skill as JSON."""
+        """Save a new skill as Markdown."""
         # Create a safe filename
         safe_title = re.sub(r'[^a-z0-9]', '_', title.lower())
-        filename = f"{safe_title}.json"
+        filename = f"{safe_title}.md"
         filepath = os.path.join(self.skills_dir, filename)
         
-        skill = {
-            "title": title,
-            "description": description,
-            "steps": steps
-        }
+        # If 'steps' is already markdown string from the LLM, use it directly. 
+        # If it's a list (legacy support), format it roughly.
+        if isinstance(steps, list):
+            steps = "\\n".join([f"- {json.dumps(s)}" for s in steps])
+            
+        content = f"# {title}\n**Description**: {description}\n\n## Steps\n{steps}\n"
         
         def _write():
             with open(filepath, "w") as f:
-                json.dump(skill, f, indent=2)
+                f.write(content)
                 
         await asyncio.to_thread(_write)
         return filepath

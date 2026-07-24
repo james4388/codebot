@@ -10,10 +10,12 @@ except ImportError:
     FunctionTool = None
 
 class CodebotToolsRegistry:
-    def __init__(self, browser_manager, skills_manager, shared_state):
+    def __init__(self, browser_manager, skills_manager, shared_state, depth=0, invoke_subagent_callback=None):
         self.browser = browser_manager
         self.skills = skills_manager
         self.shared_state = shared_state
+        self.depth = depth
+        self.invoke_subagent_callback = invoke_subagent_callback
         # shared_state includes: 'memory', 'task_complete', 'summary', 'request_visual_next_turn'
         import asyncio
         self.tool_lock = asyncio.Lock()
@@ -26,6 +28,11 @@ class CodebotToolsRegistry:
     async def browser_click(self, selector: str) -> str:
         """Click an element by its CSS selector"""
         success, err = await self.browser.smooth_click(selector)
+        return err
+
+    async def browser_drag_and_drop(self, source_selector: str, target_selector: str) -> str:
+        """Drag an element and drop it onto another element"""
+        success, err = await self.browser.smooth_drag_and_drop(source_selector, target_selector)
         return err
 
     async def browser_click_xy(self, x: float, y: float) -> str:
@@ -58,6 +65,10 @@ class CodebotToolsRegistry:
         res = await self.browser.extract_html(selector)
         return res
 
+    async def browser_read_page(self) -> str:
+        """Reads and returns all the visible text on the current webpage. Highly recommended over visual requests for verifying text-based states like success/error messages."""
+        return await self.browser.run_js("document.body.innerText")
+
     async def browser_search_elements(self, keywords: list) -> str:
         """Search for specific interactive elements on the page using a list of keywords. Matches against text, aria-labels, and selectors. Useful when the page has hundreds of elements and you know what you are looking for."""
         results = await self.browser.search_elements(keywords)
@@ -87,27 +98,77 @@ class CodebotToolsRegistry:
 
     async def ask_user(self, question: str) -> str:
         """Ask the user a question if you are stuck or need guidance"""
-        print(f"\n[bold yellow][AGENT ASKS]: {question}[/bold yellow]")
+        from rich.console import Console
+        console = Console()
+        
+        # \a is the terminal bell character (triggers sound/bounce in most terminals)
+        console.print(f"\a\n[bold yellow][AGENT ASKS]: {question}[/bold yellow]")
+        
+        # Trigger a native macOS notification since we are on a Mac
+        import os
+        os.system(f"""osascript -e 'display notification "The agent is waiting for your input!" with title "Codebot"'""")
+        
         import asyncio
         loop = asyncio.get_event_loop()
-        answer = await loop.run_in_executor(None, input, "Your answer (or 'done' if you handled it): ")
+        answer = await loop.run_in_executor(None, console.input, "[bold cyan]Your answer (or 'done' if you handled it): [/bold cyan]")
         return f"User replied: {answer}"
 
-    async def finish_task(self, summary: str) -> str:
-        """Call this when the task is fully complete"""
+    async def finish_task(self, summary: str, verification_proof: str) -> str:
+        """Call this when the task is fully complete. You MUST provide a verification_proof explaining exactly how you verified the task was successful (e.g. 'I read the page and saw the Accepted text')."""
         self.shared_state['task_complete'] = True
-        self.shared_state['summary'] = summary
+        self.shared_state['summary'] = f"{summary}\\nVerification: {verification_proof}"
         return "Task marked as complete."
+
+    async def invoke_subagent(self, role: str, persona: str, task: str) -> str:
+        """
+        Delegate a specific subtask to a specialized subagent.
+        role: A short name for the subagent (e.g., 'Leetcode Solver').
+        persona: A detailed system instruction for how the subagent should behave (e.g., 'You are an expert Python developer...').
+        task: The specific task description or prompt for the subagent.
+        Returns the final summary from the subagent.
+        """
+        if self.invoke_subagent_callback:
+            return await self.invoke_subagent_callback(role, persona, task)
+        return "Failed: invoke_subagent_callback is not set."
 
     async def update_memory(self, memory: str) -> str:
         """Update your to-do list or memory. Use this to keep track of multi-step processes or important information you don't want to forget between steps."""
         self.shared_state['memory'] = memory
         return "Memory updated successfully."
 
+    async def manage_task_list(self, action: str, task: str = "") -> str:
+        """
+        Manage a structured checklist of tasks.
+        action: 'add' (adds a new task), 'complete' (marks a task as done), 'view' (returns the current list).
+        task: The description of the task (required for 'add' and 'complete').
+        """
+        if 'task_list' not in self.shared_state:
+            self.shared_state['task_list'] = []
+            
+        if action == "add":
+            self.shared_state['task_list'].append({"task": task, "status": "pending"})
+            return f"Added task: {task}"
+        elif action == "complete":
+            for t in self.shared_state['task_list']:
+                if t["task"] == task:
+                    t["status"] = "completed"
+                    return f"Completed task: {task}"
+            return f"Task not found: {task}"
+        elif action == "view":
+            if not self.shared_state['task_list']:
+                return "Task list is empty."
+            res = "CURRENT TASK LIST:\n"
+            for i, t in enumerate(self.shared_state['task_list']):
+                mark = "[x]" if t["status"] == "completed" else "[ ]"
+                res += f"{i+1}. {mark} {t['task']}\\n"
+            return res
+        else:
+            return "Invalid action. Use 'add', 'complete', or 'view'."
+
     async def browser_request_visual(self) -> str:
-        """Request a screenshot of the current page in the next turn. Use this if you are stuck and need visual confirmation of the layout."""
+        """Request a screenshot of the current page. CRITICAL: After calling this tool, you MUST immediately stop calling tools and end your turn. The system will provide the screenshot in the NEXT user message."""
         self.shared_state['request_visual_next_turn'] = True
-        return "Visual requested for next turn."
+        return "Visual requested successfully. CRITICAL INSTRUCTION: Stop calling tools and END YOUR TURN immediately. Do not generate any more text. The screenshot will be provided in the next user message."
 
     async def type_credential(self, domain: str, field: str, selector: str = None) -> str:
         """Securely types a credential (username or password)."""
@@ -198,13 +259,22 @@ class CodebotToolsRegistry:
                 if len(res_str_truncated) > 4000:
                     res_str_truncated = res_str_truncated[:4000] + "\n... [truncated for agent context]"
                 
+                if hasattr(self, 'browser') and getattr(self.browser, 'new_tab_opened', False):
+                    self.browser.new_tab_opened = False
+                    warning = "\n\n[SYSTEM NOTIFICATION]: A new tab/popup was just opened! You are currently still in the old tab. You must use browser_switch_tab to switch to the new tab before you can interact with it."
+                    res_str_full += warning
+                    res_str_truncated += warning
+                
                 url = "unknown"
                 if hasattr(self, 'browser') and hasattr(self.browser, 'page') and self.browser.page:
                     url = self.browser.page.url
                 
+                from rich.markup import escape
+                escaped_res = escape(res_str_full)
+                
                 # Log the FULL result to the log file (dual_print handles file+console)
                 debug_info = (
-                    f"[bold green]Tool Result:[/bold green] {res_str_full}\n\n"
+                    f"[bold green]Tool Result:[/bold green] {escaped_res}\n\n"
                     f"[bold blue]--- DEBUG INFO ---[/bold blue]\n"
                     f"URL: {url}\n"
                     f"[bold blue]------------------[/bold blue]\n"
@@ -212,6 +282,20 @@ class CodebotToolsRegistry:
                 
                 if hasattr(self, 'browser') and hasattr(self.browser, 'logger'):
                     self.browser.logger(debug_info)
+                
+                # Log to metrics_logger
+                ml = self.shared_state.get('metrics_logger')
+                if ml:
+                    is_error = "Failed:" in res_str_full or "Error" in res_str_full
+                    if is_error:
+                        ml.errors_encountered += 1
+                    if func.__name__ == "ask_user":
+                        ml.human_interventions += 1
+                    ml.log_event("tool_result", {
+                        "tool": func.__name__,
+                        "is_error": is_error,
+                        "result_preview": res_str_truncated
+                    })
                 
                 # Return the truncated result to the agent so it doesn't crash
                 return res_str_truncated
@@ -221,13 +305,18 @@ class CodebotToolsRegistry:
         methods = [
             report_result(self.browser_goto), report_result(self.browser_click), report_result(self.browser_click_xy),
             report_result(self.browser_click_text), report_result(self.browser_type), report_result(self.browser_scroll),
-            report_result(self.browser_run_js), report_result(self.browser_extract_html), report_result(self.browser_get_interactables),
+            report_result(self.browser_drag_and_drop), report_result(self.browser_run_js), report_result(self.browser_extract_html), 
+            report_result(self.browser_read_page), report_result(self.browser_get_interactables),
             report_result(self.browser_search_elements), report_result(self.browser_paste), report_result(self.load_skill),
             report_result(self.ask_user), report_result(self.finish_task), report_result(self.update_memory), 
             report_result(self.browser_request_visual), report_result(self.type_credential), report_result(self.browser_wait), 
             report_result(self.browser_wait_for_condition), report_result(self.browser_observe_changes),
-            report_result(self.browser_switch_tab), report_result(self.browser_close_tab)
+            report_result(self.browser_switch_tab), report_result(self.browser_close_tab), report_result(self.manage_task_list)
         ]
+        
+        if self.depth < 3:
+            methods.append(report_result(self.invoke_subagent))
+            
         if FunctionTool:
             return [FunctionTool(func=m) for m in methods]
         return methods

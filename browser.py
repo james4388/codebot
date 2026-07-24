@@ -11,6 +11,7 @@ class BrowserManager:
         self.playwright = None
         self.context = None
         self.page = None
+        self.new_tab_opened = False
 
     async def start(self):
         import os
@@ -44,6 +45,7 @@ class BrowserManager:
         return self
 
     def _handle_new_page(self, page):
+        self.new_tab_opened = True
         self.logger(f"\n[Browser] New tab/popup opened: {page.url}.")
 
     async def ensure_valid_page(self):
@@ -91,9 +93,17 @@ class BrowserManager:
                     if (['script', 'style', 'meta', 'link', 'noscript', 'head', 'html', 'body'].includes(tagName)) continue;
                 }
                 
+                if (!el.hasAttribute('data-agent-id')) {
+                    el.setAttribute('data-agent-id', Math.random().toString(36).substring(2, 9));
+                }
+
                 const text = (el.innerText || el.value || '').trim();
                 const ariaLabel = el.getAttribute('aria-label') || '';
                 const title = el.getAttribute('title') || '';
+                const href = el.getAttribute('href') || '';
+                const src = el.getAttribute('src') || '';
+                const placeholder = el.getAttribute('placeholder') || '';
+                const nameAttr = el.getAttribute('name') || '';
                 const id = el.id ? '#' + el.id : '';
                 
                 let selector = tagName;
@@ -113,6 +123,10 @@ class BrowserManager:
                         if (text.toLowerCase().includes(k) || 
                             ariaLabel.toLowerCase().includes(k) || 
                             title.toLowerCase().includes(k) || 
+                            href.toLowerCase().includes(k) ||
+                            src.toLowerCase().includes(k) ||
+                            placeholder.toLowerCase().includes(k) ||
+                            nameAttr.toLowerCase().includes(k) ||
                             selector.toLowerCase().includes(k)) {
                             matched = true;
                             break;
@@ -125,19 +139,10 @@ class BrowserManager:
                 const x = Math.round(rect.left + rect.width / 2);
                 const y = Math.round(rect.top + rect.height / 2);
                 
-                if (ariaLabel) {
-                    selector += `[aria-label="${ariaLabel.replace('"', '\\\\"') }"]`;
-                } else if (title) {
-                    selector += `[title="${title.replace('"', '\\\\"') }"]`;
-                }
-
-                if (!el.hasAttribute('data-agent-id')) {
-                    el.setAttribute('data-agent-id', Math.random().toString(36).substring(2, 9));
-                }
-                selector += `[data-agent-id="${el.getAttribute('data-agent-id')}"]`;
+                const finalSelector = `[data-agent-id="${el.getAttribute('data-agent-id')}"]`;
                 
                 results.push({
-                    selector: selector,
+                    selector: finalSelector,
                     text: text.substring(0, 50),
                     aria_label: ariaLabel,
                     title: title,
@@ -402,6 +407,32 @@ class BrowserManager:
             return False, f"Failed to find visible bounding box or click element '{selector}'."
         except Exception as e:
             self.logger(f"Locator click failed: {e}")
+            await self.lock_user_input()
+            return False, str(e)
+
+    async def smooth_drag_and_drop(self, source_selector, target_selector):
+        await self.unlock_user_input()
+        try:
+            source_coords = await self.get_element_coordinates(source_selector)
+            target_coords = await self.get_element_coordinates(target_selector)
+            
+            if not source_coords or not target_coords:
+                await self.lock_user_input()
+                return False, f"Could not find coordinates for drag and drop."
+
+            await self._smooth_mouse_move(source_coords['x'], source_coords['y'])
+            await self.page.mouse.down()
+            await asyncio.sleep(random.uniform(0.1, 0.3))
+            
+            await self._smooth_mouse_move(target_coords['x'], target_coords['y'])
+            await asyncio.sleep(random.uniform(0.1, 0.3))
+            await self.page.mouse.up()
+            
+            await asyncio.sleep(random.uniform(0.5, 1.5))
+            await self.lock_user_input()
+            return True, "Success"
+        except Exception as e:
+            self.logger(f"Drag and drop failed: {e}")
             await self.lock_user_input()
             return False, str(e)
 
@@ -688,8 +719,10 @@ class BrowserManager:
         try:
             pages = [p for p in self.context.pages if not p.is_closed()]
             if 0 <= index < len(pages):
+                await self.unlock_user_input()
                 self.page = pages[index]
                 await self.page.bring_to_front()
+                await self.lock_user_input()
                 return True
             return False
         except Exception as e:
@@ -707,11 +740,14 @@ class BrowserManager:
                     
             if 0 <= index < len(pages):
                 target_page = pages[index]
+                if target_page == self.page:
+                    await self.unlock_user_input()
                 await target_page.close()
                 pages = [p for p in self.context.pages if not p.is_closed()]
                 if target_page == self.page and pages:
                     self.page = pages[-1]
                     await self.page.bring_to_front()
+                    await self.lock_user_input()
                 return True
             return False
         except Exception as e:
