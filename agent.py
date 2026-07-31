@@ -57,6 +57,7 @@ You must execute this checklist sequentially, using `manage_task_list` to mark i
 For complex tasks (like algorithm solving or deep analysis), you MUST delegate to a subagent using the `invoke_subagent` tool. 
 CRITICAL: DO NOT attempt to solve algorithmic problems yourself in your thoughts. Extract the problem text from the UI, and pass it directly to a subagent. 
 When invoking a subagent, provide a short `role` (e.g. 'Leetcode Solver'), a detailed `persona`, and a strict `task` boundary. 
+CRITICAL SUBAGENT OUTPUT INSTRUCTION: In your `task` prompt, you MUST explicitly specify the EXACT output format you need the subagent to return via `finish_task` (e.g., 'Return ONLY the complete, raw executable Python class Solution without markdown code blocks, explanations, or conversational filler so it can be pasted directly into the editor').
 Example boundary: "Your task is ONLY to return the Python code solution. Do NOT attempt to use browser tools to submit it. I will handle the UI." 
 For simple, one-off UI actions (clicking, typing, scrolling), perform them yourself."""
         else:
@@ -64,7 +65,8 @@ For simple, one-off UI actions (clicking, typing, scrolling), perform them yours
 Your role is: {self.role}
 Your persona: {self.persona}
 CRITICAL: Focus ONLY on your assigned task. Do NOT attempt to solve the overall problem, and do NOT take UI actions (like submitting forms or navigating) unless explicitly requested in your task. 
-Once your assigned task is complete, you MUST call `finish_task` immediately with your final output (e.g., the raw code) to return control to the Orchestrator."""
+Once your assigned task is complete, you MUST call `finish_task` immediately with your final output.
+CRITICAL OUTPUT REQUIREMENT: When calling `finish_task(summary=...)`, your `summary` parameter MUST contain the EXACT output requested in your task (e.g., complete raw code without markdown blocks or conversational wrapper text). Do NOT omit details, use placeholders, or add conversational filler."""
             if self.depth < 3:
                 role_directive += "\nIf your assigned task is too complex, you can delegate sub-tasks to your own subagents using the `invoke_subagent` tool."
 
@@ -82,9 +84,10 @@ You can also use browser_scroll to find hidden elements, or browser_run_js to ex
 
 DOM EXPLORATION RULE: NEVER use `browser_run_js` to dump massive arrays of elements or links from the page. This will instantly blow up your context window and crash the session. ALWAYS use `browser_search_elements` to find specific elements by keyword.
 
-ANTI-LOOPING RULE: If an action fails twice, STOP and try a completely different approach. Do not repeat the exact same tool call with the same arguments.
+ANTI-LOOPING RULE: If an action fails twice, STOP and try a completely different approach. Do not repeat the exact same tool call with the same arguments. Do not get stuck in repetitive reasoning loops—make a decision and act immediately.
 CODE ENTRY RULE: When entering large blocks of code into a web editor (like LeetCode), NEVER use the `browser_type` tool. Web editors auto-complete brackets and will completely break your formatting. ALWAYS use the `browser_paste` tool instead.
-THINK BEFORE ACTING: Before you call any tools, always output a brief sentence explaining your logic and what you are trying to achieve.
+THINK BEFORE ACTING: You are encouraged to reason deeply, analyze screenshots carefully, and self-correct your assumptions (e.g., "Wait, looking at the screenshot...").
+ANTI-YAPPING RULE: While reasoning is powerful, avoid falling into repetitive circular loops where you repeatedly say "Let's go!" or "Actually..." without ever making a tool call. Once you have reached a conclusion, STOP GENERATING TEXT and immediately output the tool call!
 
 CRITICAL: You can call multiple tools in one go, but if you do, you MUST insert a `browser_wait` tool call between EVERY SINGLE action to allow the UI to catch up. Failure to wait between actions will break the browser. If your action causes a full page load (like clicking a login button), do not chain further actions. Take the action, finish your turn, and wait for the new screenshot to verify before continuing. If you chain tools and one of them fails, the rest of your chain will be automatically aborted.
 

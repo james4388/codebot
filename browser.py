@@ -201,6 +201,7 @@ class BrowserManager:
     async def go_to(self, url):
         try:
             await self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            await asyncio.sleep(2.0)
             return True, ""
         except Exception as e:
             self.logger(f"Error navigating to {url}: {e}")

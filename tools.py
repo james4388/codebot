@@ -114,7 +114,7 @@ class CodebotToolsRegistry:
         return f"User replied: {answer}"
 
     async def finish_task(self, summary: str, verification_proof: str) -> str:
-        """Call this when the task is fully complete. You MUST provide a verification_proof explaining exactly how you verified the task was successful (e.g. 'I read the page and saw the Accepted text')."""
+        """Call this when the task is fully complete. The `summary` argument MUST contain the EXACT, complete output requested by your task (e.g., raw executable code without markdown blocks or conversational filler). You MUST provide a verification_proof explaining exactly how you verified the task was successful."""
         self.shared_state['task_complete'] = True
         self.shared_state['summary'] = f"{summary}\\nVerification: {verification_proof}"
         return "Task marked as complete."
@@ -240,8 +240,35 @@ class CodebotToolsRegistry:
         def report_result(func):
             @functools.wraps(func)
             async def wrapper(*args, **kwargs):
-                async with self.tool_lock:
-                    res = await func(*args, **kwargs)
+                if self.shared_state.get('abort_chain', False) and func.__name__ not in ['browser_request_visual', 'finish_task', 'ask_user']:
+                    res = "Aborted: A previous tool call in this turn failed or caused a page navigation, so remaining chained actions were skipped."
+                else:
+                    old_url = "unknown"
+                    if hasattr(self, 'browser') and hasattr(self.browser, 'page') and self.browser.page:
+                        old_url = self.browser.page.url
+
+                    async with self.tool_lock:
+                        res = await func(*args, **kwargs)
+                    res_str_check = str(res)
+                    
+                    new_url = "unknown"
+                    if hasattr(self, 'browser') and hasattr(self.browser, 'page') and self.browser.page:
+                        new_url = self.browser.page.url
+
+                    navigated = (old_url != "unknown" and new_url != "unknown" and old_url != new_url)
+                    new_tab = getattr(self.browser, 'new_tab_opened', False) if hasattr(self, 'browser') else False
+
+                    if (
+                        res_str_check.startswith("Failed") or
+                        "found no visible bounding box" in res_str_check or
+                        "could not be clicked" in res_str_check or
+                        res_str_check.startswith("Error") or
+                        navigated or
+                        new_tab
+                    ):
+                        self.shared_state['abort_chain'] = True
+                        if (navigated or new_tab) and not res_str_check.startswith("Failed") and not res_str_check.startswith("Error"):
+                            res = f"{res_str_check}\\n[SYSTEM NOTIFICATION]: Page state change detected (URL changed to {new_url} or new tab opened). Subsequent chained actions in this turn were automatically skipped so you can inspect the new page."
                 res_str_full = str(res)
                 
                 if self.shared_state.get('interrupted'):

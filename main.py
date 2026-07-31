@@ -71,6 +71,48 @@ def dual_input(prompt_text):
         f.write(clean_prompt + user_input + "\n")
     return user_input
 
+def is_gibberish_or_loop(text: str) -> tuple[bool, str]:
+    """
+    Detects if an LLM has degenerated into autoregressive gibberish, letter salad, 
+    punctuation floods, or repetitive chanting loops without penalizing legitimate long reasoning.
+    """
+    import re
+    from collections import Counter
+    
+    # 1. Punctuation / Symbol Flood (e.g. "GOGOGO!!!!!!!!!!", ")))))))))", "???????")
+    flood_match = re.search(r'([!?)(\]\/\\~|]){8,}', text)
+    if flood_match:
+        return True, f"Punctuation flood detected ('{flood_match.group(0)[:8]}...')"
+        
+    words = text.split()
+    total_words = len(words)
+    if total_words < 30:
+        return False, ""
+        
+    # 2. Letter Salad / BPE Token Degeneration (e.g. "l A l d o n e L P B U S O N EC v r i p")
+    single_char_words = sum(1 for w in words if len(w) == 1 and w.isalpha())
+    if total_words >= 50 and (single_char_words / total_words) > 0.30:
+        return True, f"Letter-salad gibberish detected ({int((single_char_words/total_words)*100)}% single-character words)"
+        
+    # 3. Chanting / Phrase Repetition (N-gram loop, e.g. "a la carte" repeated 15+ times making up >5% of text)
+    words_clean = [w.lower() for w in re.findall(r'\b[a-zA-Z]{2,}\b', text)]
+    if len(words_clean) >= 30:
+        trigrams = [tuple(words_clean[i:i+3]) for i in range(len(words_clean)-2)]
+        counts = Counter(trigrams)
+        if counts:
+            most_common_trigram, max_count = counts.most_common(1)[0]
+            if max_count >= 15 and (max_count / len(trigrams)) > 0.05:
+                phrase = " ".join(most_common_trigram)
+                return True, f"Repetitive chanting loop detected ('{phrase}' repeated {max_count} times)"
+                
+        # 4. Single-word chanting (e.g. "gogogo" or "done" repeated 20+ times making up >10% of text)
+        word_counts = Counter(words_clean)
+        for w, count in word_counts.items():
+            if len(w) >= 5 and count >= 20 and (count / len(words_clean)) > 0.10:
+                return True, f"Word chanting loop detected ('{w}' repeated {count} times)"
+                
+    return False, ""
+
 async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=None):
     global interrupted
     from metrics_logger import MetricsLogger
@@ -97,6 +139,7 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
     dual_print(f"[bold cyan]{agent_prefix} is thinking...[/bold cyan]")
     
     turns_taken = 0
+    full_generated_text = ""
     
     # We loop until task is complete.
     while not codebot_mgr.shared_state['task_complete']:
@@ -104,10 +147,14 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
             return f"Failed: Subagent exceeded max turns ({max_turns})."
             
         turns_taken += 1
+        codebot_mgr.shared_state['abort_chain'] = False
         
         try:
             from google.adk.sessions.base_session_service import GetSessionConfig
             turn_text = ""
+            runaway_turn = False
+            runaway_reason = ""
+            llm_turn_active = False
             async for event in runner.run_async(
                 user_id=user_id, 
                 session_id=adk_session_id, 
@@ -118,6 +165,10 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                 )
             ):
                 # Process streaming events
+                if not llm_turn_active:
+                    codebot_mgr.shared_state['abort_chain'] = False
+                    llm_turn_active = True
+
                 if hasattr(event, 'reasoning') and event.reasoning:
                     print(f"[dim]{agent_prefix} [Thinking]: {event.reasoning}[/dim]", end="", flush=True)
                 
@@ -126,6 +177,14 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                         if hasattr(part, 'text') and part.text:
                             print(part.text, end="", flush=True)
                             turn_text += part.text
+                            full_generated_text += part.text
+                            if len(turn_text) > 200:
+                                is_gib, gib_reason = is_gibberish_or_loop(turn_text)
+                                if is_gib:
+                                    dual_print(f"\\n\\n[bold red][SYSTEM HARNESS INTERVENTION]: Degenerate AI output detected ({gib_reason}). Aborting stream to prevent context corruption.[/bold red]")
+                                    runaway_turn = True
+                                    runaway_reason = gib_reason
+                                    break
                         # Tool calls are only resolved in the final chunk
                         if hasattr(part, 'function_call') and part.function_call:
                             from rich.markup import escape
@@ -137,9 +196,12 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                                 "name": part.function_call.name,
                                 "args": str(part.function_call.args)
                             })
+                    if runaway_turn:
+                        break
                             
                 if getattr(event, 'usage_metadata', None):
-                    tokens = event.usage_metadata.total_token_count
+                    llm_turn_active = False
+                    tokens = getattr(event.usage_metadata, 'candidates_token_count', 0) or event.usage_metadata.total_token_count
                     dual_print(f"\n[dim cyan]{agent_prefix} [DEBUG] Tokens used: {tokens}[/dim cyan]")
                     metrics_logger.total_tokens = tokens
                     metrics_logger.turns += 1
@@ -168,7 +230,11 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                         logger=dual_print
                     )
                 
-                return codebot_mgr.shared_state['summary']
+                # If this is a subagent, return both the summary and the full text it generated
+                summary = codebot_mgr.shared_state['summary']
+                if codebot_mgr.depth > 0:
+                    return f"{summary}\\n\\n[Subagent Generated Text (contains code blocks)]:\\n{full_generated_text}"
+                return summary
                 
             if codebot_mgr.shared_state['request_visual_next_turn']:
                 codebot_mgr.shared_state['request_visual_next_turn'] = False
@@ -184,6 +250,10 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                 content = types.Content(role="user", parts=parts)
                 continue
                 
+            if runaway_turn:
+                content = types.Content(role="user", parts=[types.Part.from_text(text=f"[SYSTEM HARNESS WARNING]: Your last turn degenerated into an autoregressive loop/gibberish ({runaway_reason}) and was stopped by the execution harness. Please compose yourself and output ONE single tool call IMMEDIATELY without any introductory text or reasoning.")])
+                continue
+
             # If agent didn't finish but stopped, we might need to prompt it to continue.
             content = types.Content(role="user", parts=[types.Part.from_text(text="Please continue or call finish_task.")])
 
@@ -199,9 +269,57 @@ async def main_async():
     parser.add_argument("--prompt", type=str, help="The task you want the agent to accomplish")
     parser.add_argument("--url", type=str, default="http://localhost:11434/v1", help="Ollama API URL")
     parser.add_argument("--model", type=str, default="openai/gemma4:31b", help="LiteLLM Model ID")
+    parser.add_argument("--verbose-llm", action="store_true", help="Log raw LLM requests and responses to logs/llm_raw_requests.log")
     args = parser.parse_args()
 
+    if args.verbose_llm:
+        os.makedirs("logs", exist_ok=True)
+        log_path = f"logs/llm_raw_requests_{session_id}.log"
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"LLM Raw Requests Log - Session {session_id}\\n")
+            
+        import httpx
+        import json
+        old_send = httpx.AsyncClient.send
+        
+        async def new_send(self, request, **kwargs):
+            await request.aread()
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"\\n\\n{'='*50}\\n")
+                f.write(f"[{datetime.datetime.now()}] --- REQUEST ---\\n")
+                f.write(f"URL: {request.url}\\n")
+                try:
+                    req_text = request.content.decode('utf-8')
+                    try:
+                        parsed = json.loads(req_text)
+                        f.write(json.dumps(parsed, indent=2) + "\\n")
+                    except Exception:
+                        f.write(req_text + "\\n")
+                except Exception:
+                    f.write("[Binary or unreadable request body]\\n")
+                    
+            response = await old_send(self, request, **kwargs)
+            await response.aread()
+            
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"\\n[{datetime.datetime.now()}] --- RESPONSE ---\\n")
+                try:
+                    res_text = response.content.decode('utf-8')
+                    try:
+                        parsed = json.loads(res_text)
+                        f.write(json.dumps(parsed, indent=2) + "\\n")
+                    except Exception:
+                        f.write(res_text + "\\n")
+                except Exception:
+                    f.write("[Binary or unreadable response body]\\n")
+            return response
+            
+        httpx.AsyncClient.send = new_send
+
     dual_print(Panel.fit("[bold green]Welcome to Codebot CLI Agent[/bold green]"))
+    
+    if getattr(args, 'verbose_llm', False):
+        dual_print(f"[bold yellow]Verbose LLM logging enabled. Check logs/llm_raw_requests_{session_id}.log[/bold yellow]")
 
     prompt = args.prompt
     if not prompt:
