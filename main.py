@@ -143,6 +143,10 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
     
     # We loop until task is complete.
     while not codebot_mgr.shared_state['task_complete']:
+        if interrupted or codebot_mgr.shared_state.get('interrupted'):
+            dual_print(f"\n[bold red]{agent_prefix} Execution interrupted by user.[/bold red]")
+            return "Execution interrupted by user."
+            
         if max_turns and turns_taken >= max_turns:
             return f"Failed: Subagent exceeded max turns ({max_turns})."
             
@@ -151,6 +155,7 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
         
         try:
             from google.adk.sessions.base_session_service import GetSessionConfig
+
             turn_text = ""
             runaway_turn = False
             runaway_reason = ""
@@ -164,6 +169,10 @@ async def execute_agent(codebot_mgr, prompt, user_id, adk_session_id, max_turns=
                     get_session_config=GetSessionConfig(num_recent_events=codebot_mgr.max_history_turns * 2)
                 )
             ):
+                if interrupted or codebot_mgr.shared_state.get('interrupted'):
+                    dual_print(f"\n[bold red]{agent_prefix} Execution interrupted by user.[/bold red]")
+                    return "Execution interrupted by user."
+
                 # Process streaming events
                 if not llm_turn_active:
                     codebot_mgr.shared_state['abort_chain'] = False

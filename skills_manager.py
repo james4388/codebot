@@ -3,6 +3,7 @@ import os
 import glob
 import re
 import asyncio
+import yaml
 
 class SkillsManager:
     def __init__(self, skills_dir="skills", logger=print):
@@ -16,21 +17,26 @@ class SkillsManager:
         # glob is generally fast enough, but we can run the file IO in a thread
         def _read_files():
             local_skills = []
-            for filepath in glob.glob(os.path.join(self.skills_dir, "*.md")):
+            for filepath in glob.glob(os.path.join(self.skills_dir, "*", "SKILL.md")):
                 try:
                     with open(filepath, "r") as f:
                         content = f.read()
                         
                     title = "Untitled Skill"
                     description = "No description provided."
-                    lines = content.splitlines()
-                    for line in lines:
-                        clean_line = line.strip()
-                        if clean_line.startswith('# '):
-                            title = clean_line[2:].strip()
-                        elif clean_line.lower().startswith('**description**:'):
-                            description = clean_line.split(':', 1)[1].strip()
-                            
+                    
+                    if content.startswith('---'):
+                        parts = content.split('---', 2)
+                        if len(parts) >= 3:
+                            yaml_content = parts[1]
+                            try:
+                                metadata = yaml.safe_load(yaml_content)
+                                if metadata and isinstance(metadata, dict):
+                                    title = metadata.get('name', title)
+                                    description = metadata.get('description', description)
+                            except yaml.YAMLError as e:
+                                self.logger(f"Error parsing YAML in {filepath}: {e}")
+
                     local_skills.append({
                         "title": title,
                         "description": description,
@@ -64,17 +70,18 @@ class SkillsManager:
 
     async def save_skill(self, title, description, steps):
         """Save a new skill as Markdown."""
-        # Create a safe filename
-        safe_title = re.sub(r'[^a-z0-9]', '_', title.lower())
-        filename = f"{safe_title}.md"
-        filepath = os.path.join(self.skills_dir, filename)
+        # Create a safe filename and directory
+        safe_title = re.sub(r'[^a-z0-9]', '-', title.lower()).strip('-')
+        skill_dir = os.path.join(self.skills_dir, safe_title)
+        os.makedirs(skill_dir, exist_ok=True)
+        filepath = os.path.join(skill_dir, "SKILL.md")
         
         # If 'steps' is already markdown string from the LLM, use it directly. 
         # If it's a list (legacy support), format it roughly.
         if isinstance(steps, list):
             steps = "\\n".join([f"- {json.dumps(s)}" for s in steps])
             
-        content = f"# {title}\n**Description**: {description}\n\n## Steps\n{steps}\n"
+        content = f"---\nname: {safe_title}\ndescription: >-\n  {description}\n---\n\n# {title}\n\n## Steps\n{steps}\n"
         
         def _write():
             with open(filepath, "w") as f:

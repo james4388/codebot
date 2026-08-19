@@ -1,5 +1,10 @@
+---
+name: leetcode-daily-optimal
+description: >-
+  Efficiently navigate to and solve the LeetCode daily challenge without getting stuck or hitting reasoning limits.
+---
+
 # Solve LeetCode Daily Problem
-**Description**: Efficiently navigate to and solve the LeetCode daily challenge without getting stuck or hitting reasoning limits.
 
 ## Steps
 

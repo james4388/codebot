@@ -255,8 +255,11 @@ class CodebotToolsRegistry:
                     if hasattr(self, 'browser') and hasattr(self.browser, 'page') and self.browser.page:
                         new_url = self.browser.page.url
 
-                    navigated = (old_url != "unknown" and new_url != "unknown" and old_url != new_url)
-                    new_tab = getattr(self.browser, 'new_tab_opened', False) if hasattr(self, 'browser') else False
+                    expected_navigation = func.__name__ in ['browser_goto', 'browser_switch_tab', 'browser_close_tab']
+                    navigated = (old_url != "unknown" and new_url != "unknown" and old_url != new_url) and not expected_navigation
+                    new_tab = (getattr(self.browser, 'new_tab_opened', False) if hasattr(self, 'browser') else False) and not expected_navigation
+                    if expected_navigation and hasattr(self, 'browser'):
+                        self.browser.new_tab_opened = False
 
                     if (
                         res_str_check.startswith("Failed") or
