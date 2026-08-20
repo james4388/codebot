@@ -221,6 +221,8 @@ __marimo__/
 .browser_profile
 .venv/
 logs/
+data/
+skills/*-auto/
 .DS_Store
 __pycache__/
 **/__pycache__/
