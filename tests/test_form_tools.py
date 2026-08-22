@@ -104,7 +104,8 @@ def test_form_tools_are_registered_and_build_schemas():
         # either way this builds the dict[str, str] schema, catching signature regressions.
         tools = reg.get_tools_list()
         names = {getattr(t, "name", None) or getattr(getattr(t, "func", None), "__name__", "") for t in tools}
-        assert {"browser_select_option", "browser_read_form", "browser_fill_form"} <= names
+        assert {"browser_select_option", "browser_read_form", "browser_fill_form",
+                "browser_upload_file"} <= names
         await mem.close()
 
     asyncio.run(run())

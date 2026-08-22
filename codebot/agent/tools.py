@@ -36,7 +36,7 @@ _ABORT_EXEMPT = {"browser_request_visual", "finish_task", "ask_user"}
 _SELECTOR_ARG = {
     "browser_click": "selector", "browser_type": "selector",
     "browser_paste": "selector", "browser_extract_html": "selector",
-    "browser_select_option": "selector",
+    "browser_select_option": "selector", "browser_upload_file": "selector",
 }
 
 
@@ -115,6 +115,11 @@ class CodebotToolsRegistry:
         lines = [f"{'OK  ' if r['ok'] else 'FAIL'} {r['selector']}: {r['detail']}" for r in results]
         body = f"Filled {ok_n}/{len(results)} fields.\n" + "\n".join(lines)
         return ToolResult.success(body) if ok_n else ToolResult.fail(body)
+
+    async def browser_upload_file(self, selector: str, file_path: str) -> ToolResult:
+        """Upload a local file to a file input or Upload button (e.g. an expense receipt). `selector` = the <input type=file> or the Upload button; `file_path` = absolute path (~ ok, commas for multiple). Use this instead of clicking Upload yourself — a click can't pick a file from the OS dialog."""
+        ok, msg = await self.browser.upload_file(selector, file_path)
+        return ToolResult.success(msg) if ok else ToolResult.fail(msg)
 
     async def browser_scroll(self, direction: Literal["up", "down"], amount: int) -> ToolResult:
         """Scroll the page up or down by a pixel amount. Useful to reveal hidden/off-screen elements."""
@@ -411,7 +416,7 @@ class CodebotToolsRegistry:
         methods = [
             self.browser_goto, self.browser_click, self.browser_click_xy, self.browser_click_text,
             self.browser_type, self.browser_paste, self.browser_select_option, self.browser_read_form,
-            self.browser_fill_form, self.browser_drag_and_drop, self.browser_scroll,
+            self.browser_fill_form, self.browser_upload_file, self.browser_drag_and_drop, self.browser_scroll,
             self.browser_run_js, self.browser_extract_html, self.browser_read_page,
             self.browser_search_elements, self.browser_get_interactables, self.browser_wait,
             self.browser_wait_for_condition, self.browser_observe_changes, self.browser_list_tabs,

@@ -843,8 +843,18 @@ class BrowserManager:
             const style = window.getComputedStyle(el);
             if (style.display === 'none' || style.visibility === 'hidden') continue;
             if (!el.hasAttribute('data-agent-id')) el.setAttribute('data-agent-id', Math.random().toString(36).substring(2, 9));
-            const selector = el.id ? '#' + CSS.escape(el.id)
-                : (el.name ? tag + '[name="' + el.name + '"]' : '[data-agent-id="' + el.getAttribute('data-agent-id') + '"]');
+            // Prefer a durable, human-readable handle (id/name) so memory can recall it and the
+            // trace stays readable — but ONLY when it uniquely identifies THIS element. When id/name
+            // is missing or ambiguous (duplicate ids, two forms sharing name="username", the
+            // empty-id/empty-name inputs many sites ship) fall back to the guaranteed-unique
+            // data-agent-id we just stamped — the same handle the element-listing tools use.
+            const uid = '[data-agent-id="' + el.getAttribute('data-agent-id') + '"]';
+            let selector = uid;
+            if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+                selector = '#' + CSS.escape(el.id);
+            } else if (el.name && document.querySelectorAll(tag + '[name="' + CSS.escape(el.name) + '"]').length === 1) {
+                selector = tag + '[name="' + CSS.escape(el.name) + '"]';
+            }
             const field = {selector, label: labelFor(el), type, name: el.getAttribute('name') || '',
                 required: el.required === true || el.getAttribute('aria-required') === 'true'};
             if (type === 'checkbox' || type === 'radio') field.checked = el.checked === true;
@@ -911,6 +921,97 @@ class BrowserManager:
             ok, detail = await self._fill_one(str(selector), value)
             results.append({"selector": selector, "ok": ok, "detail": detail})
         return results
+
+    async def upload_file(self, selector, file_path):
+        """Attach local file(s) to a file-upload control.
+
+        Two mechanisms are handled transparently: a real ``<input type="file">`` — which
+        Playwright can set directly even when the site HIDES it behind a styled button (the
+        common case) — and a custom "Upload"/"Choose file" trigger that pops the OS file
+        dialog, which we intercept via the file-chooser event (a coordinate/text click can
+        never pick a file out of that native dialog). ``file_path`` may be a single path or a
+        comma-separated list; ``~`` is expanded and each path must point to a real file.
+        """
+        import os
+        paths, missing = [], []
+        for p in str(file_path).split(","):
+            p = p.strip()
+            if not p:
+                continue
+            full = os.path.abspath(os.path.expanduser(p))
+            (paths if os.path.isfile(full) else missing).append(full)
+        if missing:
+            return False, (f"File(s) not found: {', '.join(missing)}. Pass an absolute path "
+                           "(e.g. /Users/you/receipt.pdf) to a file that exists on disk.")
+        if not paths:
+            return False, "No file path given."
+
+        await self.unlock_user_input()
+        sel = selector.replace(":contains(", ":has-text(")
+        names = ", ".join(os.path.basename(p) for p in paths)
+        try:
+            # 1) Direct: the selector IS (or wraps) a real <input type=file>. set_input_files
+            #    works even on hidden inputs, which is how most styled upload widgets are built.
+            for frame in self.page.frames:
+                try:
+                    base = frame.locator(sel).first
+                    if await base.count() == 0:
+                        continue
+                except Exception:
+                    continue
+                target = None
+                try:
+                    tag = (await base.evaluate("el => el.tagName")).lower()
+                    itype = await base.evaluate("el => (el.getAttribute('type') || '').toLowerCase()")
+                    if tag == "input" and itype == "file":
+                        target = base
+                except Exception:
+                    pass
+                if target is None:  # a label/div wrapping the real (often hidden) input
+                    try:
+                        inner = frame.locator(sel).locator("input[type=file]").first
+                        if await inner.count() > 0:
+                            target = inner
+                    except Exception:
+                        pass
+                if target is not None:
+                    await target.set_input_files(paths)
+                    await asyncio.sleep(random.uniform(0.4, 0.9))
+                    await self.lock_user_input()
+                    return True, f"Uploaded {names} via the file input."
+
+            # 2) Trigger: the selector is a button/label that opens the native file dialog.
+            loc = await self._focus_visible(sel)
+            if loc is None:  # accept an off-screen match too, then scroll it in
+                for frame in self.page.frames:
+                    try:
+                        cands = await frame.locator(sel).all()
+                    except Exception:
+                        cands = []
+                    if cands:
+                        loc = cands[0]
+                        break
+            if loc is None:
+                await self.lock_user_input()
+                return False, (f"Could not find '{selector}'. Point it at the <input type=file> "
+                               "or the upload button that opens the file dialog.")
+            async with self.page.expect_file_chooser(timeout=8000) as fc_info:
+                try:
+                    await loc.scroll_into_view_if_needed()
+                except Exception:
+                    pass
+                await loc.click()
+            chooser = await fc_info.value
+            await chooser.set_files(paths)
+            await asyncio.sleep(random.uniform(0.4, 0.9))
+            await self.lock_user_input()
+            return True, f"Uploaded {names} via the file dialog."
+        except Exception as e:
+            first = str(e).splitlines()[0] if str(e) else str(e)
+            self.logger(f"[Browser] upload_file failed for '{selector}': {first}")
+            await self.lock_user_input()
+            return False, (f"Upload failed: {first}. If the page uses a hidden <input type=file>, "
+                           "pass that input's selector; otherwise point at the button that opens the dialog.")
 
     # --- reading / JS ------------------------------------------------------
     async def run_js(self, script, all_frames: bool = False):
