@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     # score >= this — a mostly-successful long task shouldn't be thrown away over a soft gap.
     reflexion_min_score: int = 5
 
+    # Independent QA verifier: when a task has no deterministic success signal declared, a
+    # separate LLM reads the LIVE page (not the agent's claim) against the skill's ## Verification
+    # criteria and rules success in/out. Keeps a hallucinated finish_task from poisoning memory.
+    qa_verify: bool = True
+
     # Vision is ON-DEMAND by default: the model calls browser_request_visual when it needs
     # to look, and the harness cuts its turn off immediately and delivers the screenshot next
     # turn. Every-turn screenshots are far slower for local vision models. Set True to opt in.
@@ -67,7 +72,17 @@ class Settings(BaseSettings):
     recall_max_lessons: int = 4
     recall_max_episodes: int = 2
     recall_max_skills: int = 4
+    recall_max_selectors: int = 4     # top durable selectors surfaced per run (metric-based)
     recall_max_chars: int = 2200      # total chars injected into the system prompt
+
+    # --- Cross-run consolidation / skill versioning (offline reflection engine) ---
+    consolidate_min_runs: int = 3     # verified runs of an intent before consolidate() fires
+    skill_promote_min_runs: int = 3   # runs a candidate skill version must prove itself over
+    skill_rollback_margin: float = 0.1  # fractional cost improvement required to flip active
+    # Long runs blow a small model's context, so each trajectory over the budget is first
+    # map-reduced (head+tail summarized) into a short recipe before the final distill call.
+    consolidate_trace_budget: int = 1800   # per-trace char budget fed to the distill prompt
+    consolidate_max_map_calls: int = 8     # cap on summarization sub-calls per consolidation
 
     def ensure_dirs(self) -> None:
         for d in (self.user_data_dir, self.skills_dir, self.data_dir, self.logs_dir):

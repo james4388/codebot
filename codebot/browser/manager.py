@@ -51,6 +51,7 @@ _INTERACTABLE_JS = r"""
     const results = [];
     const elements = document.querySelectorAll('*');
     for (let el of elements) {
+        if (el.id === 'agent-status-badge') continue;  // never surface our own status overlay
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' ||
             el.offsetWidth === 0 || el.offsetHeight === 0 || style.opacity === '0') continue;
@@ -95,13 +96,46 @@ _INTERACTABLE_JS = r"""
             if (!matched) continue;
         }
         const rect = el.getBoundingClientRect();
+        const cx = Math.round(rect.left + rect.width / 2);
+        const cy = Math.round(rect.top + rect.height / 2);
+        // "visible" = center is on-screen AND nothing unrelated (e.g. a modal overlay) is drawn
+        // on top of it. elementFromPoint returns the topmost node at that point; if it is the
+        // element, a descendant, or an ancestor of it, a click there lands on our target — else
+        // the element is covered/occluded and clicking it would hit whatever is on top instead.
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        const inView = cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
+        let occluded = false, topHit = false;
+        if (inView) {
+            const hit = document.elementFromPoint(cx, cy);
+            occluded = !(hit && (el === hit || el.contains(hit) || hit.contains(el)));
+            // topHit: a click at the center lands on THIS element (or a child of it) — i.e. this is
+            // the node that actually receives the click, not a wrapper sitting behind its own child.
+            topHit = !!hit && (hit === el || el.contains(hit));
+        }
+        // "clickable": looks like a real click target (interactive tag/role, an onclick, or a
+        // pointer cursor). Used to pick the right representative when a control renders as a stack.
+        const clickable = ['button','a','input','select','textarea','option','label','summary'].includes(tagName)
+            || (el.hasAttribute('role') && ['button','link','tab','menuitem','radio','checkbox','switch','option'].includes(el.getAttribute('role')))
+            || el.hasAttribute('onclick') || style.cursor === 'pointer';
+        // Effective stacking order: the nearest ancestor with an explicit z-index governs the
+        // element's stacking context, so a frontmost modal (high z-index) outranks the page
+        // behind it. Used only for ordering — higher z is listed first.
+        let z = 0, node = el, hops = 0;
+        while (node && hops < 20) {
+            const zi = parseInt(window.getComputedStyle(node).zIndex, 10);
+            if (!isNaN(zi)) { z = zi; break; }
+            node = node.parentElement; hops++;
+        }
         results.push({
             selector: `[data-agent-id="${el.getAttribute('data-agent-id')}"]`,
             text: text.substring(0, 50), aria_label: ariaLabel, title: title,
             role: el.getAttribute('role') || '',
             disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled'),
-            x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2),
-            area: rect.width * rect.height
+            visible: inView && !occluded,
+            x: cx, y: cy,
+            area: rect.width * rect.height, z: z,
+            clickable: clickable, topHit: topHit
         });
     }
     return results;
@@ -281,14 +315,69 @@ class BrowserManager:
                 seen.add(sig)
                 unique.append(r)
 
+        unique = self._collapse_stacks(unique)
+
+        # Order so the agent reaches for the right node first: on-screen & un-occluded elements
+        # before hidden/covered ones, then frontmost (highest z) — so the active modal outranks
+        # the page behind it — then the usual size/reading-order tiebreak.
         if mode == "search":
-            unique.sort(key=lambda x: x.get("area", 0))
+            unique.sort(key=lambda x: (not x.get("visible", True), -x.get("z", 0), x.get("area", 0)))
             unique = unique[:50]
         else:
-            unique.sort(key=lambda x: (x["y"], x["x"]))
+            unique.sort(key=lambda x: (not x.get("visible", True), -x.get("z", 0), x["y"], x["x"]))
         for r in unique:
             r.pop("area", None)
+            r.pop("z", None)
+            r.pop("clickable", None)
+            r.pop("topHit", None)
         return unique
+
+    @staticmethod
+    def _collapse_stacks(elements: list) -> list:
+        """Collapse stacked wrappers into one representative each.
+
+        A single visible control is often a nest of nodes (``div > span > button``) that all
+        render the SAME text at the SAME point, so an element listing shows it 3-5 times and the
+        model may click a non-clickable wrapper. Group elements with matching text whose centers
+        nearly coincide, and keep the best target: visible, then the node that actually receives a
+        click there (clickable / topmost hit), then interactive role, then enabled, then the most
+        specific (smallest) node. Preferring the clickable node matters for custom widgets
+        (Storyline/SCORM buttons) where the nest is ``div[cursor:pointer] > span`` with NO ARIA
+        role — the inert inner span is smaller, so a size-only tiebreak would wrongly keep it and
+        hide the real target. Icons/blank-text elements are never collapsed (distinct targets that
+        merely lack text)."""
+        _INTERACTIVE = {"button", "link", "tab", "menuitem", "checkbox", "radio", "switch"}
+
+        def rank(r):
+            interactive = (r.get("role") or "") in _INTERACTIVE
+            return (bool(r.get("visible", True)),
+                    bool(r.get("clickable", False)),
+                    bool(r.get("topHit", False)),
+                    interactive,
+                    not r.get("disabled", False), -r.get("area", 0), r.get("z", 0))
+
+        used = [False] * len(elements)
+        kept = []
+        for i, r in enumerate(elements):
+            if used[i]:
+                continue
+            text = (r.get("text") or "").strip()
+            if not text:
+                kept.append(r)  # no text -> can't safely tell duplicates from distinct icons
+                continue
+            key = text[:24].lower()
+            cluster = [r]
+            used[i] = True
+            for j in range(i + 1, len(elements)):
+                if used[j]:
+                    continue
+                o = elements[j]
+                if ((o.get("text") or "").strip()[:24].lower() == key
+                        and abs(o["x"] - r["x"]) <= 25 and abs(o["y"] - r["y"]) <= 25):
+                    cluster.append(o)
+                    used[j] = True
+            kept.append(max(cluster, key=rank))
+        return kept
 
     async def search_elements(self, keywords: list) -> list:
         return await self._extract_elements(mode="search", keywords=keywords)
@@ -663,6 +752,166 @@ class BrowserManager:
             self.logger(f"[Browser] Failed to scroll: {e}")
             return False
 
+    # --- selects & forms ---------------------------------------------------
+    @staticmethod
+    def _match_option(options: list[dict], wanted: str) -> dict | None:
+        """Pick the option that best matches `wanted` (exact label/value, then partial)."""
+        w = (wanted or "").strip().lower()
+        if not w:
+            return None
+        for o in options:  # exact label or value (case-insensitive)
+            if o["label"].strip().lower() == w or o["value"].strip().lower() == w:
+                return o
+        for o in options:  # partial, either direction (skip the empty placeholder value)
+            lab = o["label"].strip().lower()
+            if lab and (w in lab or lab in w):
+                return o
+        for o in options:
+            if o["value"].strip() and w in o["value"].strip().lower():
+                return o
+        return None
+
+    async def select_option(self, selector, option):
+        """Choose an option in a native <select> by visible label (or value).
+
+        Native option lists are drawn by the OS, so coordinate/text clicks can't reach
+        them — Playwright sets the value directly and fires the change events. Matching is
+        forgiving (exact label, then case-insensitive/partial) and selection is by index so
+        it is unambiguous even when several options share a value.
+        """
+        await self.unlock_user_input()
+        selector = selector.replace(":contains(", ":has-text(")
+        try:
+            loc = None
+            for frame in self.page.frames:
+                try:
+                    for cand in await frame.locator(selector).all():
+                        if await cand.is_visible():
+                            loc = cand
+                            break
+                except Exception:
+                    continue
+                if loc:
+                    break
+            if not loc:
+                await self.lock_user_input()
+                return False, f"Could not find a visible element for '{selector}'."
+            tag = (await loc.evaluate("el => el.tagName")).lower()
+            if tag != "select":
+                await self.lock_user_input()
+                return False, (f"'{selector}' is a <{tag}>, not a native <select> — this is a custom dropdown. "
+                               "Open it with browser_click, then click the option with browser_click_text.")
+            options = await loc.evaluate(
+                "el => Array.from(el.options).map((o, i) => "
+                "({value: o.value, label: (o.label || o.text || '').trim(), index: i}))")
+            chosen = self._match_option(options, option)
+            if chosen is None:
+                labels = ", ".join(repr(o["label"]) for o in options if o["label"]) or "(no options)"
+                await self.lock_user_input()
+                return False, f"No option matching '{option}'. Available options: {labels}."
+            try:
+                await loc.scroll_into_view_if_needed()
+            except Exception:
+                pass
+            await loc.select_option(index=chosen["index"])
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            await self.lock_user_input()
+            return True, f"Selected '{chosen['label'] or chosen['value']}'."
+        except Exception as e:
+            self.logger(f"[Browser] select_option failed for '{selector}': {e}")
+            await self.lock_user_input()
+            return False, str(e)
+
+    _READ_FORM_JS = r"""
+    (scopeSel) => {
+        const root = scopeSel ? document.querySelector(scopeSel) : document;
+        if (!root) return {fields: []};
+        const labelFor = (el) => {
+            let lab = '';
+            if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) lab = l.innerText; }
+            if (!lab) { const w = el.closest('label'); if (w) lab = w.innerText; }
+            if (!lab) lab = el.getAttribute('aria-label') || '';
+            if (!lab) { const lb = el.getAttribute('aria-labelledby'); if (lb) { const t = document.getElementById(lb); if (t) lab = t.innerText; } }
+            if (!lab) lab = el.getAttribute('placeholder') || '';
+            return lab.trim().replace(/\s+/g, ' ').slice(0, 80);
+        };
+        const out = [];
+        for (const el of root.querySelectorAll('input, select, textarea, button[type="submit"]')) {
+            const tag = el.tagName.toLowerCase();
+            const type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : tag;
+            if (type === 'hidden') continue;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') continue;
+            if (!el.hasAttribute('data-agent-id')) el.setAttribute('data-agent-id', Math.random().toString(36).substring(2, 9));
+            const selector = el.id ? '#' + CSS.escape(el.id)
+                : (el.name ? tag + '[name="' + el.name + '"]' : '[data-agent-id="' + el.getAttribute('data-agent-id') + '"]');
+            const field = {selector, label: labelFor(el), type, name: el.getAttribute('name') || '',
+                required: el.required === true || el.getAttribute('aria-required') === 'true'};
+            if (type === 'checkbox' || type === 'radio') field.checked = el.checked === true;
+            else if (tag === 'select') {
+                field.value = ((el.options[el.selectedIndex] || {}).text || '').trim();
+                field.options = Array.from(el.options).map(o => (o.label || o.text || '').trim()).filter(Boolean).slice(0, 25);
+            } else if (type === 'submit' || tag === 'button') field.text = (el.innerText || el.value || '').trim().slice(0, 40);
+            else field.value = el.value || '';
+            out.push(field);
+            if (out.length >= 60) break;
+        }
+        return {fields: out};
+    }
+    """
+
+    async def read_form(self, selector=""):
+        """Return the page's form controls (across frames) as a list of field descriptors."""
+        fields = []
+        for frame in self.page.frames:
+            try:
+                res = await frame.evaluate(self._READ_FORM_JS, selector or "")
+            except Exception:
+                continue
+            if res and res.get("fields"):
+                fields.extend(res["fields"])
+            if len(fields) >= 60:
+                break
+        return {"fields": fields[:60]}
+
+    async def _fill_one(self, selector, value):
+        sel = selector.replace(":contains(", ":has-text(")
+        loc = await self._focus_visible(sel)
+        if not loc:
+            return False, "no visible element for this selector"
+        try:
+            tag = (await loc.evaluate("el => el.tagName")).lower()
+            itype = (await loc.evaluate("el => (el.getAttribute('type') || '').toLowerCase()")) if tag == "input" else ""
+        except Exception:
+            tag, itype = "", ""
+        val = "" if value is None else str(value)
+        if tag == "select":
+            return await self.select_option(sel, val)
+        if itype in ("checkbox", "radio"):
+            want = val.strip().lower() in ("1", "true", "yes", "on", "check", "checked", "x")
+            try:
+                if itype == "radio":
+                    await loc.check()
+                    return True, "selected"
+                await loc.set_checked(want)
+                return True, "checked" if want else "unchecked"
+            except Exception as e:
+                return False, str(e)
+        try:  # text-like: clear then type humanized
+            await loc.fill("")
+        except Exception:
+            pass
+        ok = await self.smooth_type(sel, val)
+        return (True, "typed") if ok else (False, "could not type into this field")
+
+    async def fill_form(self, fields: dict) -> list:
+        """Fill many controls in order; each element's kind (text/select/checkbox) is auto-detected."""
+        results = []
+        for selector, value in fields.items():
+            ok, detail = await self._fill_one(str(selector), value)
+            results.append({"selector": selector, "ok": ok, "detail": detail})
+        return results
+
     # --- reading / JS ------------------------------------------------------
     async def run_js(self, script, all_frames: bool = False):
         import json
@@ -690,7 +939,36 @@ class BrowserManager:
         return "None"
 
     async def read_page_text(self) -> str:
-        return await self.run_js("document.body.innerText")
+        # Read EVERY frame, not just the top document: on iframe apps (SCORM courses, embedded
+        # editors, checkout widgets) the real content lives inside a child frame, so the top
+        # document's innerText is often just chrome — or, mid-action, only our own injected
+        # "🤖 Agent Interacting…" badge. That empty/badge-only read used to blind the agent (and
+        # the independent verifier) to whether a click actually did anything. We also hide the
+        # status badge during the read so its text never pollutes the page content.
+        js = """() => {
+            const badge = document.getElementById('agent-status-badge');
+            const prev = badge ? badge.style.display : null;
+            if (badge) badge.style.display = 'none';
+            let t = '';
+            try { t = (document.body && document.body.innerText) ? document.body.innerText : ''; }
+            finally { if (badge && prev !== null) badge.style.display = prev; }
+            return t;
+        }"""
+        parts, seen, total = [], set(), 0
+        for frame in self.page.frames:  # frames[0] is the main frame, so it leads
+            try:
+                txt = (await frame.evaluate(js) or "").strip()
+            except Exception:
+                continue
+            if not txt or txt in seen:
+                continue
+            seen.add(txt)
+            parts.append(txt)
+            total += len(txt)
+            if total > 12000:  # plenty for the model/verifier; guard against frame-heavy pages
+                break
+        text = "\n\n".join(parts).strip()
+        return text or "(no visible text found on the page)"
 
     async def extract_html(self, selector):
         try:

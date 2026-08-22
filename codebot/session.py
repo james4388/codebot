@@ -70,4 +70,5 @@ class AgentState:
     task_list: list[dict] = field(default_factory=list)
     request_visual_next_turn: bool = False
     abort_chain: bool = False
+    loaded_skill: tuple[str, int] | None = None  # (slug, version) of a skill loaded this run
     metrics: "MetricsLogger | None" = None

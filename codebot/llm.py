@@ -77,20 +77,51 @@ class LLMClient:
         return [hashing_embed(t) for t in texts]
 
 
+def _json_candidates(s: str) -> list[str]:
+    """Substrings that might be the JSON object, most-likely first."""
+    s = s.strip()
+    out = [s]
+    start = s.find("{")
+    if start != -1:
+        depth = 0
+        for i in range(start, len(s)):
+            if s[i] == "{":
+                depth += 1
+            elif s[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    out.append(s[start:i + 1])  # first balanced object
+                    break
+        end = s.rfind("}")
+        if end > start:
+            out.append(s[start:end + 1])  # greedy first-brace..last-brace
+    return out
+
+
 def _extract_json(raw: str) -> dict:
+    """Best-effort parse of a JSON object from a (possibly chatty) local-model reply.
+
+    Local models wrap JSON in prose, ```fences```, or reasoning blocks (<think>…</think>,
+    <|special|> tokens). Strip those, then try the whole string, a fenced block, and a
+    balanced-brace scan before giving up.
+    """
     if not raw:
         return {}
-    # strip code fences
-    raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        pass
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end > start:
+    raw = re.sub(r"(?is)<think>.*?</think>", "", raw)
+    raw = re.sub(r"(?is)<thinking>.*?</thinking>", "", raw)
+    raw = re.sub(r"<\|[^>]*\|>", "", raw).strip()
+
+    candidates: list[str] = []
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        candidates.append(fence.group(1))
+    candidates += _json_candidates(raw)
+
+    for cand in candidates:
         try:
-            return json.loads(raw[start:end + 1])
+            v = json.loads(cand)
+            if isinstance(v, dict):
+                return v
         except Exception:
-            return {}
+            continue
     return {}

@@ -1,5 +1,7 @@
 ---
 name: leetcode-daily-optimal
+domain: leetcode.com
+success_signal: accepted
 description: >-
   Efficiently navigate to and solve the LeetCode daily challenge without getting stuck or hitting reasoning limits.
 ---

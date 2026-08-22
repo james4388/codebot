@@ -21,6 +21,13 @@ try:
 except ImportError:  # pragma: no cover
     FunctionTool = None
 
+# Bookkeeping / meta tools — free housekeeping (planning, notes, looking), not task work.
+# Excluded from the tool-call count and cost so the judge/metrics don't penalize using them.
+META_TOOLS = {
+    "update_memory", "take_note", "review_notes", "manage_task_list", "load_skill",
+    "browser_request_visual", "browser_list_tabs", "ask_user",
+}
+
 # Tools that are expected to change the URL — navigation past them is not a failure.
 _NAV_TOOLS = {"browser_goto", "browser_switch_tab", "browser_close_tab"}
 # Tools exempt from chain-abort (they must run even after a prior failure).
@@ -29,6 +36,7 @@ _ABORT_EXEMPT = {"browser_request_visual", "finish_task", "ask_user"}
 _SELECTOR_ARG = {
     "browser_click": "selector", "browser_type": "selector",
     "browser_paste": "selector", "browser_extract_html": "selector",
+    "browser_select_option": "selector",
 }
 
 
@@ -79,6 +87,35 @@ class CodebotToolsRegistry:
         ok, msg = await self.browser.smooth_drag_and_drop(source_selector, target_selector)
         return ToolResult.success(msg) if ok else ToolResult.fail(msg)
 
+    async def browser_select_option(self, selector: str, option: str) -> ToolResult:
+        """Select an option in a dropdown (<select>) by its visible label. Use this for native dropdowns — their option list is drawn by the OS, so browser_click / browser_click_text / coordinates CANNOT reach the options. Pass the <select>'s selector and the option's visible text (e.g. option='Irresponsible AI use'); matching is forgiving. If the element is a custom (non-<select>) dropdown, this tells you to open it with browser_click then browser_click_text the option instead."""
+        ok, msg = await self.browser.select_option(selector, option)
+        return ToolResult.success(msg) if ok else ToolResult.fail(msg)
+
+    async def browser_read_form(self, selector: str = "") -> ToolResult:
+        """Read a form before filling it: returns JSON for every control — its selector, label, type, current value, required flag, and (for dropdowns) the available options. Optionally pass a container CSS selector to scope to one form. Use this to learn the exact selectors and option labels, then call browser_fill_form."""
+        data = await self.browser.read_form(selector)
+        fields = data.get("fields", [])
+        if not fields:
+            return ToolResult.fail("No form fields found. Try browser_read_page or browser_search_elements instead.")
+        return ToolResult.success(json.dumps(fields))
+
+    async def browser_fill_form(self, fields: dict[str, str]) -> ToolResult:
+        """Fill several form fields in ONE call. `fields` maps each control's CSS selector to the value to set, e.g. {"#name": "Jane", "select[name='dept']": "Engineering", "#agree": "true"}. The element kind is auto-detected: text/textarea is typed, a <select> is set to the option whose label matches the value, and a checkbox/radio is toggled by a truthy value ("true"/"yes"/"check"). Get exact selectors and option labels first with browser_read_form. Reports per-field success."""
+        if not fields:
+            return ToolResult.fail("No fields given. Pass a mapping of CSS selector -> value.")
+        results = await self.browser.fill_form(fields)
+        for r in results:  # feed each field's outcome to the selector-success cache
+            try:
+                await self.memory.record_action(
+                    self.browser.current_domain, "browser_fill_form", str(r["selector"]), bool(r["ok"]))
+            except Exception:
+                pass
+        ok_n = sum(1 for r in results if r["ok"])
+        lines = [f"{'OK  ' if r['ok'] else 'FAIL'} {r['selector']}: {r['detail']}" for r in results]
+        body = f"Filled {ok_n}/{len(results)} fields.\n" + "\n".join(lines)
+        return ToolResult.success(body) if ok_n else ToolResult.fail(body)
+
     async def browser_scroll(self, direction: Literal["up", "down"], amount: int) -> ToolResult:
         """Scroll the page up or down by a pixel amount. Useful to reveal hidden/off-screen elements."""
         ok = await self.browser.scroll(direction, amount)
@@ -98,11 +135,11 @@ class CodebotToolsRegistry:
         return ToolResult.success(await self.browser.read_page_text())
 
     async def browser_search_elements(self, keywords: list[str]) -> ToolResult:
-        """Search visible elements by a list of keywords (matches text, aria-labels, and selectors). Prefer this over browser_get_interactables when you know what you are looking for."""
+        """Search visible elements by a list of keywords (matches text, aria-labels, and selectors). Prefer this over browser_get_interactables when you know what you are looking for. Each result has a `visible` flag: true = on-screen and clickable, false = off-screen or COVERED by something on top (e.g. a modal) — clicking it would miss, so close the overlay or scroll first. Results are ordered visible-first, then frontmost, and stacked duplicates of one control are collapsed to a single entry, so prefer the FIRST match."""
         return ToolResult.success(json.dumps(await self.browser.search_elements(keywords)))
 
     async def browser_get_interactables(self, limit: int = 50, offset: int = 0) -> ToolResult:
-        """List ALL interactive elements (paginated with limit/offset). Token-heavy — use only as a last resort when browser_search_elements cannot find what you need."""
+        """List ALL interactive elements (paginated with limit/offset). Token-heavy — use only as a last resort when browser_search_elements cannot find what you need. Each result has a `visible` flag (false = off-screen or covered by an overlay); results are ordered visible-first then frontmost, so prefer the earliest visible match."""
         items = await self.browser.get_interactables()
         total = len(items)
         page = json.dumps(items[offset:offset + limit])
@@ -153,6 +190,10 @@ class CodebotToolsRegistry:
     # --- agent-control tools ----------------------------------------------
     async def load_skill(self, title: str) -> ToolResult:
         """Load the detailed steps of a skill by its title."""
+        try:
+            self.state.loaded_skill = self.memory.resolve_skill_ref(title)
+        except Exception:
+            pass
         return ToolResult.success(await self.memory.get_skill(title))
 
     async def update_memory(self, memory: str) -> ToolResult:
@@ -369,7 +410,8 @@ class CodebotToolsRegistry:
     def get_tools_list(self):
         methods = [
             self.browser_goto, self.browser_click, self.browser_click_xy, self.browser_click_text,
-            self.browser_type, self.browser_paste, self.browser_drag_and_drop, self.browser_scroll,
+            self.browser_type, self.browser_paste, self.browser_select_option, self.browser_read_form,
+            self.browser_fill_form, self.browser_drag_and_drop, self.browser_scroll,
             self.browser_run_js, self.browser_extract_html, self.browser_read_page,
             self.browser_search_elements, self.browser_get_interactables, self.browser_wait,
             self.browser_wait_for_condition, self.browser_observe_changes, self.browser_list_tabs,

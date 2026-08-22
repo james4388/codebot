@@ -29,9 +29,12 @@ CREATE TABLE IF NOT EXISTS runs (
     agent_success INTEGER, judge_score INTEGER, judge_verdict TEXT,
     hallucination INTEGER DEFAULT 0, verified INTEGER DEFAULT 0,
     turns INTEGER, tool_calls INTEGER, errors INTEGER, interventions INTEGER,
-    output_tokens INTEGER, duration REAL, summary TEXT, created_at REAL, embedding TEXT
+    output_tokens INTEGER, duration REAL, summary TEXT, created_at REAL, embedding TEXT,
+    trajectory TEXT, skill_slug TEXT DEFAULT '', skill_version INTEGER DEFAULT 0, cost REAL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_key ON runs(domain, intent);
+-- NOTE: the index on (skill_slug, skill_version) is created in _migrate(), AFTER those
+-- columns are guaranteed to exist (an old DB's runs table won't have them at this point).
 
 CREATE TABLE IF NOT EXISTS lessons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,7 +61,18 @@ CREATE TABLE IF NOT EXISTS skills_index (
     slug TEXT PRIMARY KEY, name TEXT, description TEXT,
     domain TEXT DEFAULT '', intent TEXT DEFAULT '', auto INTEGER DEFAULT 1,
     status TEXT DEFAULT 'candidate', success_signal TEXT, checksum TEXT,
-    best_score INTEGER DEFAULT 0, uses INTEGER DEFAULT 0, embedding TEXT, updated_at REAL
+    best_score INTEGER DEFAULT 0, uses INTEGER DEFAULT 0, embedding TEXT, updated_at REAL,
+    version INTEGER DEFAULT 1, qa_criteria TEXT
+);
+
+-- Per-version history for auto-induced skills: A/B metrics + rollback provenance.
+CREATE TABLE IF NOT EXISTS skill_versions (
+    slug TEXT, version INTEGER, checksum TEXT, body_path TEXT,
+    source_run_ids TEXT, sample_size INTEGER DEFAULT 0,
+    avg_score REAL DEFAULT 0, avg_cost REAL DEFAULT 0,
+    status TEXT DEFAULT 'candidate', notes TEXT DEFAULT '',
+    created_at REAL, updated_at REAL,
+    PRIMARY KEY (slug, version)
 );
 
 CREATE TABLE IF NOT EXISTS macros (
@@ -80,6 +94,30 @@ class Store:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=3000")
         self.conn.executescript(_SCHEMA)
+        self._migrate()
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotently add columns/tables introduced after a DB was first created.
+
+        ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, so a DB made by an
+        older version is missing the newer columns — add them here (safe to run every start).
+        """
+        def col_names(table: str) -> set[str]:
+            return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+        run_cols = col_names("runs")
+        for col, ddl in (("trajectory", "TEXT"), ("skill_slug", "TEXT DEFAULT ''"),
+                         ("skill_version", "INTEGER DEFAULT 0"), ("cost", "REAL")):
+            if col not in run_cols:
+                self.conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+        skill_cols = col_names("skills_index")
+        if "version" not in skill_cols:
+            self.conn.execute("ALTER TABLE skills_index ADD COLUMN version INTEGER DEFAULT 1")
+        if "qa_criteria" not in skill_cols:
+            self.conn.execute("ALTER TABLE skills_index ADD COLUMN qa_criteria TEXT")
+        # Safe now that skill_slug/skill_version are guaranteed to exist on runs.
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_skill ON runs(skill_slug, skill_version)")
         self.conn.commit()
 
     def close(self) -> None:
@@ -110,6 +148,46 @@ class Store:
             "SELECT COUNT(*) c FROM runs WHERE domain=? AND intent=? AND verified=1",
             (domain, intent)).fetchone()
         return row["c"] if row else 0
+
+    def verified_count_for_intent(self, intent: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) c FROM runs WHERE intent=? AND verified=1", (intent,)).fetchone()
+        return row["c"] if row else 0
+
+    def best_cost_for_intent(self, intent: str) -> float | None:
+        """Lowest cost among verified runs of this intent (the bar a new run must beat)."""
+        row = self.conn.execute(
+            "SELECT MIN(cost) c FROM runs WHERE intent=? AND verified=1 AND cost IS NOT NULL",
+            (intent,)).fetchone()
+        return row["c"] if row and row["c"] is not None else None
+
+    def recent_runs(self, intent: str, limit: int = 20, verified_only: bool = False) -> list[dict]:
+        """Newest-first runs for an intent (with trajectory + cost) — the reflection corpus."""
+        q = "SELECT * FROM runs WHERE intent=?"
+        if verified_only:
+            q += " AND verified=1"
+        q += " ORDER BY created_at DESC LIMIT ?"
+        return [dict(r) for r in self.conn.execute(q, (intent, limit)).fetchall()]
+
+    def runs_for_skill(self, slug: str, version: int | None = None) -> list[dict]:
+        q = "SELECT * FROM runs WHERE skill_slug=?"
+        args: list = [slug]
+        if version is not None:
+            q += " AND skill_version=?"
+            args.append(version)
+        q += " ORDER BY created_at DESC"
+        return [dict(r) for r in self.conn.execute(q, tuple(args)).fetchall()]
+
+    def best_run_domain(self, intent: str) -> str | None:
+        """The domain of the best verified run for this intent.
+
+        Recall runs before the first navigation (domain unknown), so we resolve the
+        likely domain from history to unlock the domain-keyed selector/episode tiers.
+        """
+        row = self.conn.execute(
+            "SELECT domain FROM runs WHERE intent=? AND verified=1 AND domain!='' "
+            "ORDER BY judge_score DESC, tool_calls ASC LIMIT 1", (intent,)).fetchone()
+        return row["domain"] if row else None
 
     # --- lessons -----------------------------------------------------------
     def lesson_by_hash(self, text_hash: str) -> dict | None:
@@ -195,6 +273,12 @@ class Store:
             "SELECT * FROM selector_stats WHERE domain=? AND success>fail "
             "ORDER BY success DESC, last_used DESC LIMIT ?", (domain, limit)).fetchall()]
 
+    def tool_reliability(self, domain: str, limit: int = 8) -> list[dict]:
+        """Per-tool hit rate on a domain (aggregate over selectors) — 'which approach works'."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT tool, SUM(success) AS success, SUM(fail) AS fail FROM selector_stats "
+            "WHERE domain=? GROUP BY tool ORDER BY success DESC LIMIT ?", (domain, limit)).fetchall()]
+
     # --- skills index ------------------------------------------------------
     def get_skill_index(self, slug: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM skills_index WHERE slug=?", (slug,)).fetchone()
@@ -213,6 +297,88 @@ class Store:
             f"INSERT INTO skills_index ({cols}) VALUES ({qs}) "
             f"ON CONFLICT(slug) DO UPDATE SET {updates}", tuple(k.values()))
         self.conn.commit()
+
+    # --- skill versions (A/B history + rollback) ---------------------------
+    def add_skill_version(self, slug, version, checksum, body_path, source_run_ids,
+                          status="candidate", notes="") -> None:
+        now = time.time()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO skill_versions (slug, version, checksum, body_path, source_run_ids, "
+            "sample_size, avg_score, avg_cost, status, notes, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,0,0,0,?,?,?,?)",
+            (slug, version, checksum, body_path, json.dumps(source_run_ids), status, notes, now, now))
+        self.conn.commit()
+
+    def skill_versions_for(self, slug: str) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM skill_versions WHERE slug=? ORDER BY version", (slug,)).fetchall()]
+
+    def get_skill_version(self, slug: str, version: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM skill_versions WHERE slug=? AND version=?", (slug, version)).fetchone()
+        return dict(row) if row else None
+
+    def next_skill_version(self, slug: str) -> int:
+        row = self.conn.execute("SELECT MAX(version) m FROM skill_versions WHERE slug=?", (slug,)).fetchone()
+        return (row["m"] or 0) + 1
+
+    def active_skill_version(self, slug: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT version FROM skill_versions WHERE slug=? AND status='active' "
+            "ORDER BY version DESC LIMIT 1", (slug,)).fetchone()
+        return row["version"] if row else None
+
+    def set_active_version(self, slug: str, version: int, note: str = "") -> None:
+        """Flip the active version: demote the prior active to retired, promote this one."""
+        now = time.time()
+        self.conn.execute("UPDATE skill_versions SET status='retired', updated_at=? "
+                          "WHERE slug=? AND status='active' AND version!=?", (now, slug, version))
+        self.conn.execute("UPDATE skill_versions SET status='active', notes=?, updated_at=? "
+                          "WHERE slug=? AND version=?", (note, now, slug, version))
+        self.conn.execute("UPDATE skills_index SET version=?, updated_at=? WHERE slug=?", (version, now, slug))
+        self.conn.commit()
+
+    def update_version_metrics(self, slug: str, version: int) -> dict:
+        """Recompute a version's A/B metrics.
+
+        Prefer runs that actually *loaded* this version. A freshly-distilled candidate has none
+        yet, so fall back to the runs it was distilled from (``source_run_ids``) — that trace is
+        exactly what the version encodes, so its cost/score is a fair proxy until live runs arrive.
+        """
+        row = self.conn.execute(
+            "SELECT COUNT(*) n, AVG(judge_score) s, AVG(cost) c FROM runs "
+            "WHERE skill_slug=? AND skill_version=?", (slug, version)).fetchone()
+        n, s, c = (row["n"] or 0), (row["s"] or 0.0), (row["c"] or 0.0)
+        if n == 0:
+            v = self.get_skill_version(slug, version)
+            ids = json.loads(v["source_run_ids"] or "[]") if v and v.get("source_run_ids") else []
+            if ids:
+                qs = ",".join("?" * len(ids))
+                r2 = self.conn.execute(
+                    f"SELECT COUNT(*) n, AVG(judge_score) s, AVG(cost) c FROM runs WHERE run_id IN ({qs})",
+                    tuple(ids)).fetchone()
+                n, s, c = (r2["n"] or 0), (r2["s"] or 0.0), (r2["c"] or 0.0)
+        self.conn.execute("UPDATE skill_versions SET sample_size=?, avg_score=?, avg_cost=?, updated_at=? "
+                          "WHERE slug=? AND version=?", (n, s, c, time.time(), slug, version))
+        self.conn.commit()
+        return {"n": n, "avg_score": s, "avg_cost": c}
+
+    def set_skill_signal(self, slug: str, signal: str | None) -> None:
+        self.conn.execute("UPDATE skills_index SET success_signal=?, updated_at=? WHERE slug=?",
+                          (signal, time.time(), slug))
+        self.conn.commit()
+
+    def update_skill_index_active(self, slug: str, status: str, version: int, checksum: str) -> None:
+        self.conn.execute(
+            "UPDATE skills_index SET status=?, version=?, checksum=?, updated_at=? WHERE slug=?",
+            (status, version, checksum, time.time(), slug))
+        self.conn.commit()
+
+    def intents_with_verified_runs(self, min_count: int) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT intent, COUNT(*) c FROM runs WHERE verified=1 AND intent!='' "
+            "GROUP BY intent HAVING c >= ?", (min_count,)).fetchall()
+        return [r["intent"] for r in rows]
 
     # --- macros ------------------------------------------------------------
     def get_macro(self, domain: str, intent: str) -> dict | None:

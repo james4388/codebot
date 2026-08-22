@@ -26,6 +26,24 @@ def temp_settings() -> Settings:
     return cfg
 
 
+def write_skill(cfg, slug, *, domain=None, signal=None, description="test skill",
+                steps="1. do it", verification=None) -> Path:
+    """Write a SKILL.md so verification is declared in-skill (no hardcoded domain map)."""
+    d = cfg.skills_dir / slug
+    d.mkdir(parents=True, exist_ok=True)
+    fm = [f"name: {slug}"]
+    if domain:
+        fm.append(f"domain: {domain}")
+    if signal:
+        fm.append(f"success_signal: {signal}")
+    fm.append(f"description: >-\n  {description}")
+    body = f"# {slug}\n\n## Steps\n{steps}\n"
+    if verification:
+        body += f"\n## Verification\n{verification}\n"
+    (d / "SKILL.md").write_text("---\n" + "\n".join(fm) + "\n---\n\n" + body)
+    return d
+
+
 def verdict(score, passed, worked=None, failed=None, diff=None, halluc=False):
     return {"score": score, "passed": passed, "hallucination": halluc, "review": "test",
             "what_worked": worked or [], "what_failed": failed or [], "do_differently": diff or []}

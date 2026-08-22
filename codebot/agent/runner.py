@@ -24,6 +24,7 @@ from ..metrics import MetricsLogger
 from ..session import AgentState, BudgetExceeded, RunContext
 from .agent import CodebotAgent
 from .guards import GibberishThrottle
+from .tools import META_TOOLS
 
 _subagent_counter = itertools.count(1)
 
@@ -182,7 +183,8 @@ async def _execute(ctx: RunContext, agent: CodebotAgent, task: str,
                             fc = part.function_call
                             ctx.log.print(
                                 f"[bold magenta]\n{prefix} [TOOL CALL] {fc.name}({escape(str(fc.args))})[/bold magenta]")
-                            metrics.tool_calls += 1
+                            if fc.name not in META_TOOLS:  # bookkeeping tools are free — don't count them
+                                metrics.tool_calls += 1
                             metrics.log_event("tool_call", {"name": fc.name, "args": str(fc.args)[:300]})
                     if runaway_reason:
                         break
@@ -281,26 +283,59 @@ async def run_root_task(ctx: RunContext, task: str) -> str:
         record = metrics.build_record(
             task=task, success=state.task_complete, summary=state.summary,
             verification_proof=state.verification_proof)
-        record.task_category = await ctx.memory.classify_task(task)
-        metrics.finish(record)
+        record.task_category = await ctx.memory.classify_task(task)  # provisional (for the judge prompt)
+        if state.loaded_skill:  # provenance for skill-version A/B measurement
+            record.skill_slug, record.skill_version = state.loaded_skill
 
         # --- judge (always, success or fail) ---
         verdict = await evaluate_run(ctx, record)
-        ctx.log.print(f"[bold magenta]--- Judge (score {verdict.get('score', '?')}/10) ---\n"
-                      f"{verdict.get('review', '')}[/bold magenta]")
+        # Finalize the intent from the strongest available signal so learning is filed under a
+        # stable bucket (the loaded skill / judge's canonical label) — not the raw prompt wording.
+        record.task_category = (ctx.memory.resolve_intent(state.loaded_skill, verdict.get("intent_label"))
+                                or record.task_category)
+        metrics.finish(record)
+        avail = "" if verdict.get("available", True) else " [UNAVAILABLE → verifier decides]"
+        ctx.log.print(
+            f"[bold magenta]--- Judge (score {verdict.get('score', '?')}/10, "
+            f"pass={verdict.get('passed')}, halluc={verdict.get('hallucination')}){avail} ---\n"
+            f"{verdict.get('review', '')}[/bold magenta]")
+        for label, key in (("worked", "what_worked"), ("failed", "what_failed"),
+                           ("do-differently", "do_differently")):
+            for item in verdict.get(key, []) or []:
+                ctx.log.print(f"[dim]  · {label}: {item}[/dim]")
 
-        # --- capture LIVE page text for the independent verifier (untruncated,
-        #     read straight from the browser — not from the agent's own claim) ---
-        verify_text, current_url = "", ""
+        # --- capture LIVE page text + a screenshot for the independent verifier
+        #     (read straight from the browser — never the agent's own claim; "pic or it
+        #     didn't happen"). The screenshot is saved as proof and fed to the QA verifier. ---
+        verify_text, current_url, verify_shot = "", "", None
         if state.task_complete:
             try:
                 verify_text = await ctx.browser.read_page_text()
                 current_url = ctx.browser.get_url()
+                verify_shot = await ctx.browser.get_screenshot_bytes()
+                if verify_shot:
+                    proof = cfg.logs_dir / f"proof_{sid}.jpg"
+                    proof.write_bytes(verify_shot)
+                    ctx.log.print(f"[dim]Saved completion-proof screenshot: {proof}[/dim]")
             except Exception:
                 pass
 
         # --- WRITE PATH: turn this run into durable memory ---
-        await ctx.memory.on_run_finished(record, verdict, verify_text, current_url)
+        await ctx.memory.on_run_finished(record, verdict, verify_text, current_url, verify_shot)
+
+        # Milestone: once enough verified runs of this intent have accrued, look back across
+        # them (distill a candidate skill version + A/B-promote/roll back). Fires periodically
+        # (every Nth verified run) to keep the extra LLM cost bounded.
+        try:
+            vcount = ctx.memory.store.verified_count_for_intent(record.task_category)
+            if vcount >= cfg.consolidate_min_runs and vcount % cfg.consolidate_min_runs == 0:
+                ctx.log.print("[dim cyan]Consolidating skill memory for this task…[/dim cyan]")
+                summary = await ctx.memory.consolidate(record.task_category)
+                import json as _json
+                ctx.log.print(f"[dim cyan]Consolidation result:\n"
+                              f"{_json.dumps(summary, indent=2, default=str)}[/dim cyan]")
+        except Exception:
+            pass
 
         if ctx.interrupted:
             break

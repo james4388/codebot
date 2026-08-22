@@ -34,6 +34,8 @@ class RunRecord:
     duration_seconds: float = 0.0
     domains_visited: list[str] = field(default_factory=list)
     trajectory: list[str] = field(default_factory=list)
+    skill_slug: str = ""       # the skill the agent loaded this run (provenance for A/B)
+    skill_version: int = 0
 
 
 class MetricsLogger:

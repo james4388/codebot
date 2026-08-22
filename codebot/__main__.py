@@ -99,6 +99,10 @@ async def main_async():
     parser.add_argument("--reflexion-retries", type=int, help="Reflexion retries on failure")
     parser.add_argument("--token-budget", type=int, help="Per-run output-token ceiling")
     parser.add_argument("--verbose-llm", action="store_true", help="Log raw LLM requests")
+    parser.add_argument("--reflect", nargs="?", const="", default=None, metavar="INTENT",
+                        help="Offline: consolidate skills for an intent (or all if omitted). No browser.")
+    parser.add_argument("--rollback", nargs="+", metavar="SLUG",
+                        help="Offline: roll a skill slug back to a prior version (default: best prior).")
     args = parser.parse_args()
 
     config = _build_settings(args)
@@ -113,6 +117,24 @@ async def main_async():
         _install_verbose_llm(config.logs_dir / f"llm_raw_{session_id}.log")
 
     log.print(Panel.fit("[bold green]Codebot — local self-improving browser agent[/bold green]"))
+
+    # Offline reflection: consolidate / roll back skills without launching a browser.
+    if args.reflect is not None or args.rollback:
+        llm = LLMClient(config.model, config.base_url, config.api_key,
+                        embed_model=config.embed_model, logger=log)
+        memory = MemorySystem(config, logger=log, llm=llm)
+        await memory.startup()
+        try:
+            if args.rollback:
+                slug = args.rollback[0]
+                ver = int(args.rollback[1]) if len(args.rollback) > 1 else None
+                res = await memory.rollback(slug, ver)
+            else:
+                res = await memory.consolidate(args.reflect or None)
+            log.print(Panel.fit(f"[bold green]{res}[/bold green]"))
+        finally:
+            await memory.close()
+        return
 
     prompt = args.prompt or log.input("[bold cyan]Enter your prompt:[/bold cyan] ")
 
